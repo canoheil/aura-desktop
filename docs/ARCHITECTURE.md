@@ -436,7 +436,7 @@ pub trait Tool: Send + Sync {
     - welcome_back    (بیکاری بیشتر از ۳۰ دقیقه و حالا برگشته) → wave
     - long_session    (بیشتر از ۲ ساعت فعالیت بدون وقفه)
     - musing          (فقط سطح «زیاد»، تصادفی)
-  تریگر برنده → درخواست کوتاه به AI → emit("proactive_message")
+  تریگر برنده → درخواست کوتاه به AI (+ «Write in Persian/English.»، بخش زبان در CHARACTER.md) → emit("proactive_message")
 ```
 
 | سطح | حداکثر پیام در روز (به جز یادآوری‌ها) |
