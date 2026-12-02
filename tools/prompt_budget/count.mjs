@@ -43,10 +43,10 @@ console.log(pad(['block', 'chars', ...Object.keys(tok)]));
 for (const r of table) console.log(pad(r));
 
 const get = (name, i) => table.find(r => r[0] === name)[2 + i];
-console.log(`\nbudget @ num_ctx=${numCtx}  (reply reserve 400, safety 10%)`);
+console.log(`\nbudget @ num_ctx=${numCtx}  (reply reserve 200 = chat mode, safety 10%)`);
 Object.keys(tok).forEach((name, i) => {
   const sys = get('core', i) + get('relationship', i) + get('memory (EN facts)', i) + (numCtx >= 8192 ? get('extended (>=8k)', i) : 0) + PER_MSG;
-  const avail = Math.floor(numCtx * 0.9) - 400 - sys - get('turn context', i);
+  const avail = Math.floor(numCtx * 0.9) - 200 - sys - get('turn context', i);
   const ex = get('exchange FA', i) + 2 * PER_MSG;
   const noTools = avail, oneTool = avail - get('tools: 1 (router hit)', i), allTools = avail - get('tools: all 6', i);
   console.log(`${name.padEnd(9)} system ${sys}  | history left: no tools ${noTools} (~${Math.floor(noTools / ex)} FA exchanges), 1 tool ${oneTool}, all tools ${allTools} (~${Math.floor(allTools / ex)})`);

@@ -46,7 +46,10 @@ Ollama هر دو رو داره (`/api/chat` و `/v1/chat/completions`). چون �
     "keep_alive": "30m",                    // مدت بارگذاری‌شده موندن مدل بعد از آخرین پیام
     "think": false,                         // برای مدل‌های استدلالی: جواب سریع‌تر
     "temperature": 0.8,
-    "num_predict": 400,                     // حداکثر طول جواب (حباب چت کوچیکه)
+    "reply": {                              // کنترل طول جواب (ARCHITECTURE.md: «کنترل طول جواب»)
+      "chat":   { "soft_sentences": 3, "soft_chars": 300,  "num_predict": 200 },
+      "detail": { "soft_chars": 1200, "num_predict": 600 }
+    },
     "utility_model": null,                  // مدل کوچیک‌تر برای خلاصه‌سازی (اختیاری)
     "timeout_secs": 120                     // اولین درخواست بعد از بارگذاری مدل کُنده
   }
@@ -79,7 +82,7 @@ Ollama هر دو رو داره (`/api/chat` و `/v1/chat/completions`). چون �
   "truncate": false,
   "shift": false,
   "tools": [ { "type": "function", "function": { "name": "reminder", "description": "...", "parameters": { } } } ],
-  "options": { "num_ctx": 8192, "temperature": 0.8, "num_predict": 400 }
+  "options": { "num_ctx": 8192, "temperature": 0.8, "num_predict": 200 }
 }
 ```
 
