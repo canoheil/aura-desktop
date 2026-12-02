@@ -1,0 +1,12 @@
+{
+  "name": "aura-prompt-budget",
+  "private": true,
+  "type": "module",
+  "description": "Count Aura's prompt blocks (docs/CHARACTER.md) in real tokenizers of common Ollama models",
+  "scripts": { "count": "node count.mjs" },
+  "dependencies": {
+    "@lenml/tokenizer-gemma3": "3.7.2",
+    "@lenml/tokenizer-llama3_1": "3.7.2",
+    "@lenml/tokenizer-qwen3": "3.7.2"
+  }
+}

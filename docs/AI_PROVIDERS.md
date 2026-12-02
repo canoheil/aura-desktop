@@ -28,7 +28,7 @@ Ollama هر دو رو داره (`/api/chat` و `/v1/chat/completions`). چون �
     "provider": "ollama",
     "base_url": "http://localhost:11434",  // یا آدرس یه سیستم دیگه توی شبکه
     "model": "",                            // در اولین اجرا از لیست مدل‌ها انتخاب می‌شه
-    "num_ctx": 8192,                        // اندازه context (حافظه بیشتری می‌گیره)
+    "num_ctx": 8192,                        // اندازه context. با 4096 هم کار می‌کنه (حالت فشرده)
     "keep_alive": "30m",                    // مدت بارگذاری‌شده موندن مدل بعد از آخرین پیام
     "think": false,                         // برای مدل‌های استدلالی: جواب سریع‌تر
     "temperature": 0.8,
@@ -62,7 +62,7 @@ Ollama هر دو رو داره (`/api/chat` و `/v1/chat/completions`). چون �
   "stream": true,
   "think": false,
   "keep_alive": "30m",
-  "tools": [ { "type": "function", "function": { "name": "set_reminder", "description": "...", "parameters": { } } } ],
+  "tools": [ { "type": "function", "function": { "name": "reminder", "description": "...", "parameters": { } } } ],
   "options": { "num_ctx": 8192, "temperature": 0.8, "num_predict": 400 }
 }
 ```
