@@ -1,0 +1,31 @@
+# Dependencies & build output
+node_modules/
+dist/
+build/
+.svelte-kit/
+.vite/
+src-tauri/target/
+src-tauri/gen/
+
+# Live2D proprietary runtime (download manually from live2d.com)
+public/live2d/live2dcubismcore*.js
+
+# Third-party / sample Live2D models (licensed separately)
+models/*
+!models/aura/
+!models/README.md
+
+# Editor & OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# Env & secrets
+.env
+.env.*
+*.local
+
+# Logs
+*.log
