@@ -7,35 +7,35 @@
 │                                                                  │
 │  ┌──────── Character Window (شفاف، همیشه رو) ─────────┐          │
 │  │  Svelte 5 + TypeScript                              │          │
-│  │  ┌───────────────┐  ┌────────────────────────────┐  │          │
-│  │  │ CharacterView │  │ ChatBubble / ChatInput     │  │          │
-│  │  │  PixiJS v8    │  │ History panel, RTL         │  │          │
-│  │  │  Live2D       │  │ Tool-confirm bubble        │  │          │
-│  │  │  Halo (FX)    │  └────────────────────────────┘  │          │
-│  │  └───────────────┘                                  │          │
+│  │  ┌────────────────┐  ┌───────────────────────────┐  │          │
+│  │  │ CharacterView  │  │ ChatBubble / ChatInput    │  │          │
+│  │  │  PixiJS v8     │  │ History panel, RTL        │  │          │
+│  │  │  SpriteRenderer│  │ Tool-confirm bubble       │  │          │
+│  │  │  Director      │  └───────────────────────────┘  │          │
+│  │  │  Halo (FX)     │                                 │          │
+│  │  └────────────────┘                                 │          │
 │  └──────────────▲──────────────────────────────────────┘          │
-│                 │  Tauri IPC (commands, events, Channel)          │
+│                 │  Tauri IPC (commands، events، Channel)          │
 │  ┌──────────────┴─────────── Rust Core ────────────────────────┐  │
-│  │  ai/        کلاینت OpenAI-compatible، استریم SSE، پروفایل‌ها │  │
+│  │  ai/        ChatProvider trait ← OllamaProvider (v1)         │  │
 │  │  persona/   Prompt Builder، صمیمیت، Mood                     │  │
 │  │  memory/    SQLite: تاریخچه، Facts، خلاصه‌ها                 │  │
 │  │  tools/     رجیستری ابزارها، مجوزها، حلقه Tool Calling      │  │
 │  │  proactive/ زمان‌بند، تریگرها، محدودیت‌ها                    │  │
-│  │  window/    Click-through، ردیابی موس، موقعیت                │  │
-│  │  secrets    Windows Credential Manager (keyring)             │  │
+│  │  window/    Click-through، موقعیت                            │  │
 │  └──────────────────────────────┬──────────────────────────────┘  │
-│                                 │ HTTPS / HTTP                    │
-└─────────────────────────────────┼─────────────────────────────────┘
-                                  ▼
-        Gemini · OpenRouter · OpenAI · 9router (localhost:20128) · Ollama
+│                                 │ HTTP (NDJSON stream)            │
+│                                 ▼                                 │
+│                      Ollama  ·  localhost:11434                   │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
 ### اصول طراحی
 
-1. **همه درخواست‌های AI از سمت Rust فرستاده می‌شن.** WebView هیچ‌وقت مستقیم به سرویس AI وصل نمی‌شه. نتیجه‌ش اینه که مشکل CORS (مثلاً با localhost) پیش نمیاد و کلید API هیچ‌وقت به JavaScript نمی‌رسه.
-2. **رندرر کاراکتر قابل تعویضه.** فرانت‌اند فقط با رابط `CharacterRenderer` کار می‌کنه، نه مستقیم با Live2D.
-3. **سرویس‌ها قابل تعویضن.** هر سرویس فقط یه پروفایله (آدرس + مدل + کلید). منطق اختصاصی هر سرویس توی کد نیست.
-4. **همه‌چی لوکاله.** حافظه، تنظیمات و تاریخچه روی سیستم خودت می‌مونه.
+1. **همه درخواست‌های AI از سمت Rust فرستاده می‌شن.** WebView هیچ‌وقت مستقیم به Ollama وصل نمی‌شه. این‌جوری مشکل CORS پیش نمیاد و بعداً که کلید API اضافه بشه، هیچ‌وقت به JavaScript نمی‌رسه.
+2. **سرویس AI پشت یه trait تعریف می‌شه.** نسخه ۱ فقط `OllamaProvider` داره، ولی بقیه کد با `ChatProvider` کار می‌کنه. برای اضافه کردن Gemini یا 9router بعداً کافیه یه پیاده‌سازی جدید (`OpenAiCompatProvider`) نوشته بشه.
+3. **انیمیشن‌ها با داده تعریف می‌شن.** کد اسم فریم‌ها رو نمی‌دونه و همه‌چی از `manifest.json` خونده می‌شه. انیمیشن جدید = import + یه خط در جدول نگاشت.
+4. **همه‌چی لوکاله.** حافظه، تنظیمات، تاریخچه و خود مدل AI روی سیستم خودت می‌مونن.
 5. **سبک.** وقتی بیکاره FPS پایین میاد و وقتی مخفیه رندر متوقف می‌شه.
 
 ---
@@ -48,16 +48,13 @@ aura-desktop/
 │   ├── src/
 │   │   ├── main.rs
 │   │   ├── lib.rs              # ثبت پلاگین‌ها، commands و state
-│   │   ├── config.rs           # تنظیمات کلی (JSON در %APPDATA%)
-│   │   ├── secrets.rs          # keyring wrapper
+│   │   ├── config.rs           # تنظیمات (JSON در %APPDATA%)
 │   │   ├── ai/
-│   │   │   ├── mod.rs
-│   │   │   ├── profile.rs      # ProviderProfile
-│   │   │   ├── openai_compat.rs# /chat/completions، /models
-│   │   │   ├── stream.rs       # پارس SSE → ChatEvent
-│   │   │   └── types.rs        # Message، ToolCall، ...
+│   │   │   ├── mod.rs          # ChatProvider trait، ChatEvent
+│   │   │   ├── types.rs        # Message، ToolCall، ToolDef، ...
+│   │   │   └── ollama.rs       # /api/chat (NDJSON)، /api/tags، /api/show، /api/version
 │   │   ├── persona/
-│   │   │   ├── prompt.rs       # Prompt Builder
+│   │   │   ├── prompt.rs       # Prompt Builder + بودجه توکن
 │   │   │   ├── affection.rs
 │   │   │   └── mood.rs
 │   │   ├── memory/
@@ -74,8 +71,7 @@ aura-desktop/
 │   │   │   ├── engine.rs
 │   │   │   └── triggers.rs
 │   │   └── window/
-│   │       ├── click_through.rs
-│   │       └── cursor.rs
+│   │       └── click_through.rs
 │   ├── capabilities/           # مجوزهای Tauri v2
 │   └── tauri.conf.json
 ├── src/                        # Svelte frontend
@@ -83,27 +79,28 @@ aura-desktop/
 │   │   ├── character/          # پنجره اصلی شفاف
 │   │   └── settings/           # پنجره تنظیمات (پنجره عادی)
 │   ├── lib/
-│   │   ├── renderer/
-│   │   │   ├── CharacterRenderer.ts   # رابط
-│   │   │   ├── Live2DRenderer.ts
-│   │   │   ├── halo/                  # Halo FX (Pixi filters)
-│   │   │   └── modelContract.ts       # نام پارامترها و حالت‌ها
+│   │   ├── character/
+│   │   │   ├── manifest.ts         # تایپ و لودر manifest.json
+│   │   │   ├── SpriteRenderer.ts   # PixiJS: نمایش فریم‌ها، crossfade، hit test
+│   │   │   ├── Director.ts         # ماشین حالت انیمیشن (پایین)
+│   │   │   ├── ambient.ts          # تنفس و شناور بودن با کد
+│   │   │   ├── halo.ts             # هاله (Pixi Graphics + Glow filter)
+│   │   │   └── emotionMap.ts       # نگاشت تگ احساس به انیمیشن
 │   │   ├── chat/
 │   │   │   ├── ChatBubble.svelte
 │   │   │   ├── ChatInput.svelte
 │   │   │   ├── HistoryPanel.svelte
-│   │   │   └── emotionParser.ts       # پارسر تگ‌های استریم
+│   │   │   └── emotionParser.ts    # پارسر تگ‌های استریم
 │   │   ├── ipc/                # wrapperهای تایپ‌دار برای commands
 │   │   ├── i18n/               # fa.json، en.json
 │   │   └── stores/
 │   └── app.css
 ├── public/
-│   └── live2d/                 # live2dcubismcore.min.js (gitignored، دانلود دستی)
-├── models/                     # مدل‌های Live2D (gitignored به جز aura/)
-│   ├── samples/                # Hiyori و...
-│   └── aura/                   # مدل اختصاصی (فاز ۷)
-├── assets/
-│   └── reference/              # شیت کاراکتر و مرجع‌ها
+│   └── sprites/aura/           # فریم‌ها + manifest.json (خروجی tools/import_sprites.py)
+├── tools/                      # اسکریپت‌های پایتون برای آماده‌سازی asset
+│   ├── import_sprites.py
+│   └── despill.py
+├── assets/reference/           # شیت کاراکتر و مرجع‌ها
 └── docs/
 ```
 
@@ -120,11 +117,11 @@ aura-desktop/
 | `skipTaskbar` | `true` |
 | `shadow` | `false` |
 | `resizable` | `false` (اندازه از تنظیمات Scale میاد) |
-| اندازه پیش‌فرض | حدود 720×1000 (کاراکتر سمت راست، حباب چت سمت چپ) |
+| اندازه پیش‌فرض | حدود 640×560 در مقیاس ۱۰۰٪ (کاراکتر سمت راست، حباب چت سمت چپ) |
 | موقعیت پیش‌فرض | پایین‌راست، بالای تسک‌بار |
 
 ### Settings Window
-یه پنجره عادی با تب‌های: سرویس‌ها، شخصیت، رفتار، ظاهر، ابزارها، حافظه، درباره.
+یه پنجره عادی با تب‌های: سرویس AI، شخصیت، رفتار، ظاهر، ابزارها، حافظه، درباره.
 
 ---
 
@@ -136,94 +133,128 @@ aura-desktop/
 Rust thread (حدود 30Hz)                  Frontend
 ───────────────────────                  ────────
 GetCursorPos + window rect
-  │ emit("cursor", {x, y, inside})  ──▶  1. ردیابی چشم (حتی بیرون پنجره)
-  │                                      2. اگر inside:
-  │                                         hitTest(x, y)
-  │                                         = پیکسل غیرشفاف کاراکتر یا UI؟
-  │  ◀── invoke("set_click_through", !hit)
+  │ emit("cursor", {x, y, inside})  ──▶  اگر inside:
+  │                                        hit = renderer.isOpaqueAt(x, y)
+  │                                              || داخل مستطیل حباب یا ورودی چت
+  │  ◀── invoke("set_click_through", !hit)  (فقط وقتی حالت عوض بشه)
   ▼
 window.set_ignore_cursor_events(bool)
 ```
 
-- Hit test روی آلفای کاراکتر و مستطیل‌های UI (حباب و ورودی) انجام می‌شه.
-- تغییر حالت فقط وقتی فرستاده می‌شه که حالت واقعاً عوض شده باشه.
-- همین جریان موقعیت موس برای «نگاه به موس» هم استفاده می‌شه.
+برای `isOpaqueAt` از هر فریم یه **ماسک آلفای کوچیک‌شده** (یک‌چهارم اندازه) موقع لود ساخته می‌شه. ۸۴ فریم در این اندازه حدود ۶۵۰ کیلوبایت حافظه می‌گیرن.
 
 ---
 
-## 🎭 رابط CharacterRenderer
+## 🎞️ لایه کاراکتر
+
+### SpriteRenderer
 
 ```ts
-export type Emotion =
-  | 'neutral' | 'smile' | 'smirk' | 'wink' | 'surprised'
-  | 'sad' | 'annoyed' | 'shy' | 'sleepy' | 'thinking';
-
-export type HaloState =
-  | 'calm' | 'thinking' | 'speaking' | 'happy'
-  | 'annoyed' | 'sleepy' | 'offline';
-
-export interface CharacterRenderer {
-  load(modelUrl: string): Promise<void>;
-  setEmotion(e: Emotion, opts?: { durationMs?: number }): void;
-  playMotion(group: 'Idle' | 'TapHead' | 'TapBody' | 'Greet' | 'Think'): void;
-  lookAt(x: number, y: number): void;       // مختصات صفحه
-  setMouthOpen(v: number): void;            // 0..1 برای lip-sync
+export interface SpriteRenderer {
+  load(manifestUrl: string): Promise<void>;       // پیش‌لود همه فریم‌ها + ماسک‌ها
+  show(action: ActionName, frame: number): void;  // فقط نمایش، بدون منطق زمان‌بندی
+  crossfadeTo(action: ActionName, frame: number, ms?: number): void;
+  setAmbient(offsetY: number, breathScale: number): void; // از ambient.ts
   setHalo(state: HaloState): void;
-  hitTest(x: number, y: number): 'head' | 'body' | null;
-  isOpaqueAt(x: number, y: number): boolean; // برای click-through
-  setScale(s: number): void;
-  setFrameRate(fps: number): void;          // بیکاری = FPS پایین
+  isOpaqueAt(screenX: number, screenY: number): boolean;
+  hitRegion(screenX: number, screenY: number): 'head' | 'body' | null; // سر = ۱۸٪ بالای بدن
+  setScale(s: number): void;                      // ضربدر devicePixelRatio
+  setFrameRate(fps: number): void;                // بیکاری = 30، انیمیشن = 60
   destroy(): void;
 }
 ```
 
-پیاده‌سازی نسخه ۱ `Live2DRenderer` روی **PixiJS v8 + `untitled-pixi-live2d-engine`** (مجوز MIT، پشتیبانی Cubism 2 تا 5) ساخته می‌شه. اگه به مشکل بخوریم، گزینه جایگزین **Cubism SDK for Web** رسمیه.
+- **PixiJS v8:** یه `Sprite` که texture اون عوض می‌شه، به‌اضافه یه `Sprite` دوم فقط برای crossfade. هاله پشت کاراکتر کشیده می‌شه.
+- **فیلتر texture:** `linear`. Pixi موقع آپلود texture آلفا رو premultiply می‌کنه، پس لبه‌ها حاشیه تیره پیدا نمی‌کنن.
+- **HiDPI:** بوم با `devicePixelRatio` ساخته می‌شه. روی مقیاس ۱۵۰٪ ویندوز، اسپرایت ۱.۵ برابر بزرگ می‌شه (بخش رزولوشن در [SPRITES.md](SPRITES.md#️-محدودیتهای-شناختهشده)).
 
-> ⚖️ **مجوز:** فایل `live2dcubismcore.min.js` نرم‌افزار انحصاری Live2D هست. باید از سایت Live2D دانلود بشه و داخل `public/live2d/` گذاشته بشه، ولی **توی گیت کامیت نمی‌شه**. مدل‌های نمونه (Hiyori و...) هم تحت «Free Material License» هستن و کامیت نمی‌شن.
+### 🎬 Animation Director
+
+یه ماشین حالت که تصمیم می‌گیره چی پخش بشه. ورودی‌هاش رویدادهای اپ هستن و خروجیش دستورهای `show` و `crossfadeTo`.
+
+```
+               ┌──────────── هر 6–14s ────────────┐
+               ▼                                   │
+   ┌──────────────────┐  پایان دور  ┌────────────┐ │
+   │  REST            │◀───────────│ idle (×1)  │─┘
+   │  idle#0 + ambient│            └────────────┘
+   └──┬───┬───┬───┬───┘
+      │   │   │   └─ user_typing ──────▶ listening (loop)
+      │   │   └───── request_sent ─────▶ thinking  (loop)
+      │   └───────── emotion(tag) ─────▶ happy/sad/... (×1، بعد talk یا rest)
+      └───────────── greet ────────────▶ wave (×1)
+
+   thinking ── first_token ──▶ talk (loop) ── stream_done ──▶ [emotion ×1] ──▶ REST
+   هر حالت ── error ──▶ error (یک‌باره، نگه داشتن فریم آخر ۳ ثانیه) ──▶ REST
+```
+
+| قانون | توضیح |
+|---|---|
+| جابه‌جایی عادی | در انتهای دور انیمیشن فعلی (فریم ۰ همه انیمیشن‌ها یکیه، پس پرشی نیست) |
+| جابه‌جایی فوری | `user_typing`، `error`: crossfade صد و بیست میلی‌ثانیه‌ای |
+| اولویت | error > listening > thinking > talk > emotion > greet > idle accent > rest |
+| زمان‌بندی | `durations_ms` هر فریم از manifest، با ساعت `requestAnimationFrame` |
+| تنفس | `ambient.ts` همیشه فعاله، حتی موقع پخش انیمیشن (با دامنه کمتر) |
+| انیمیشن ناموجود | برگشت به fallback از `emotionMap.ts` (مثلاً `annoyed` → `sad`، و اگه اونم نبود → rest) |
 
 ---
 
 ## 💬 جریان یک پیام
 
 ```
-کاربر تایپ می‌کنه
-   │
+کاربر تایپ می‌کنه ──▶ Director: listening
+   │ Enter
    ▼
-invoke("chat_send", { text, channel })
+invoke("chat_send", { text, channel }) ──▶ Director: thinking
    │
    ▼  Rust
 1. ذخیره پیام کاربر در history
-2. Prompt Builder:
+2. Prompt Builder (بودجه = num_ctx پروفایل):
      [system] هسته شخصیت Aura
      [system] سطح صمیمیت + Mood فعلی
      [system] زمان و تاریخ، زبان رابط
-     [system] Factهای مرتبط از حافظه
+     [system] Factهای مهم از حافظه
      [system] خلاصه گفتگوهای قبلی
-     [...]    N پیام آخر (تا جایی که بودجه توکن اجازه بده)
+     [...]    N پیام آخر (تا جایی که بودجه اجازه بده)
      [user]   پیام جدید
-3. POST {base_url}/chat/completions  (stream: true، tools: [...])
-4. پارس SSE ─┬─▶ delta متن   ──▶ Channel: { type: "delta", text }
-             ├─▶ tool_calls  ──▶ بررسی مجوز ─▶ (تأیید کاربر؟) ─▶ اجرا ─▶ برگشت به ۳
-             └─▶ [DONE]      ──▶ Channel: { type: "done" }
+3. provider.chat(request) ── Ollama: POST /api/chat  (stream، tools، think، options.num_ctx، keep_alive)
+4. پارس NDJSON ─┬─▶ message.thinking ──▶ Channel: { type: "thinking" }  (متنش نمایش داده نمی‌شه)
+                ├─▶ message.content  ──▶ Channel: { type: "delta", text }
+                ├─▶ tool_calls       ──▶ بررسی مجوز ─▶ (تأیید کاربر؟) ─▶ اجرا ─▶ برگشت به ۳
+                └─▶ done: true       ──▶ Channel: { type: "done", usage }
 5. ذخیره پاسخ + به‌روزرسانی صمیمیت و Mood
    │
    ▼  Frontend
 emotionParser: تگ‌های [[emo:x]] رو از متن جدا می‌کنه
-   ├─▶ renderer.setEmotion(x)
-   ├─▶ متن تمیز ──▶ ChatBubble (افکت تایپ)
-   └─▶ setMouthOpen() هم‌زمان با نمایش کاراکترها
+   ├─▶ Director.emotion(x)       (اولین delta ← talk)
+   └─▶ متن تمیز ──▶ ChatBubble (افکت تایپ)
 ```
+
+### ChatProvider (Rust)
+
+```rust
+#[async_trait]
+pub trait ChatProvider: Send + Sync {
+    async fn health(&self) -> Result<ProviderInfo>;                 // نسخه، در دسترس بودن
+    async fn list_models(&self) -> Result<Vec<ModelInfo>>;
+    async fn model_caps(&self, model: &str) -> Result<ModelCaps>;   // tools، thinking، context_length
+    async fn chat(&self, req: ChatRequest, tx: Sender<ChatEvent>, cancel: CancellationToken) -> Result<()>;
+}
+```
+
+جزئیات `OllamaProvider` در [AI_PROVIDERS.md](AI_PROVIDERS.md).
 
 ### رویدادهای Channel
 
 ```ts
 type ChatEvent =
   | { type: 'start'; messageId: string }
+  | { type: 'thinking' }                         // مدل استدلالی در حال فکر کردن
   | { type: 'delta'; text: string }
   | { type: 'tool_request'; id: string; tool: string; args: unknown; needsConfirm: boolean }
   | { type: 'tool_result'; id: string; ok: boolean; summary: string }
   | { type: 'done'; usage?: { prompt: number; completion: number } }
-  | { type: 'error'; kind: 'network' | 'auth' | 'rate_limit' | 'provider' | 'cancelled'; message: string };
+  | { type: 'error'; kind: 'unreachable' | 'model_missing' | 'provider' | 'cancelled'; message: string };
 ```
 
 ### Commandهای اصلی IPC
@@ -232,17 +263,17 @@ type ChatEvent =
 |---|---|
 | `chat_send` / `chat_cancel` | ارسال پیام و لغو پاسخ |
 | `history_list` / `history_clear` | تاریخچه |
-| `profiles_list` / `profile_save` / `profile_delete` / `profile_activate` | پروفایل‌های سرویس |
-| `profile_test` | تست اتصال، لیست مدل‌ها و تست tools |
-| `secret_set` / `secret_delete` | کلید API (کلید هیچ‌وقت به فرانت برنمی‌گرده) |
-| `settings_get` / `settings_set` | تنظیمات |
+| `ai_status` | آیا Ollama در دسترسه، نسخه‌ش چیه، مدل فعلی کدومه |
+| `ai_models` / `ai_model_caps` | لیست مدل‌ها و قابلیت‌های هر مدل |
+| `ai_pull_model` | دانلود مدل با نمایش پیشرفت (Channel) |
+| `settings_get` / `settings_set` | تنظیمات (شامل آدرس Ollama، مدل، num_ctx، keep_alive، think) |
 | `memory_facts_list` / `memory_fact_update` / `memory_fact_delete` | حافظه |
 | `tool_confirm` | پاسخ کاربر به درخواست مجوز |
 | `set_click_through` | Click-through |
 
 ### رویدادهای سراسری (Rust → Frontend)
 
-`cursor`، `proactive_message`، `reminder_due`، `profile_changed`، `settings_changed`
+`cursor`، `proactive_message`، `reminder_due`، `ai_status_changed`، `settings_changed`
 
 ---
 
@@ -256,7 +287,7 @@ CREATE TABLE messages (
   role TEXT NOT NULL,            -- user | assistant | tool | proactive
   content TEXT NOT NULL,
   emotion TEXT,
-  profile_id TEXT,
+  model TEXT,
   created_at INTEGER NOT NULL
 );
 
@@ -291,8 +322,8 @@ CREATE TABLE kv (                -- affection، mood، آمار
 ```
 
 - **Facts** هم توسط خود Aura با ابزار `remember` ثبت می‌شن و هم دستی از تنظیمات.
-- در نسخه ۱ همه Factهای مهم (importance ≥ 3) و چندتا از آخرین‌ها وارد پرامپت می‌شن. جستجوی معنایی با embedding بعداً اضافه می‌شه.
-- **خلاصه‌سازی:** وقتی پیام‌های خلاصه‌نشده از آستانه رد بشن، با «مدل کمکی» پروفایل (اگه تعریف شده باشه) خلاصه می‌شن.
+- **بودجه توکن:** چون پیش‌فرض‌ها کوچیکن (پیش‌فرض Ollama روی کارت‌های زیر ۲۴ گیگ VRAM فقط 4k هست)، Prompt Builder به ترتیب اولویت حذف می‌کنه: پیام‌های قدیمی، بعد خلاصه، بعد Factهای کم‌اهمیت. هسته شخصیت هیچ‌وقت حذف نمی‌شه.
+- **خلاصه‌سازی:** وقتی پیام‌های خلاصه‌نشده از آستانه رد بشن، با همون مدل (یا یه «مدل کمکی» کوچیک‌تر اگه تعریف شده باشه) خلاصه می‌شن، **فقط وقتی کاربر بیکاره** تا GPU درگیر جواب دادن نباشه.
 
 ---
 
@@ -319,6 +350,7 @@ pub trait Tool: Send + Sync {
 | `set_reminder`، `cancel_reminder`، `notes_create`، `remember`، `forget` | خودکار |
 | `open_url`، `launch_app`، `read_clipboard` | با تأیید |
 
+- ابزارها **فقط وقتی فرستاده می‌شن که مدل قابلیت `tools` داشته باشه** (از `/api/show`). در غیر این صورت چت عادی کار می‌کنه و تنظیمات توضیح می‌ده چرا ابزارها غیرفعالن.
 - حداکثر ۵ دور Tool Calling برای هر پیام.
 - `launch_app` فقط برنامه‌های لیست سفید و میانبرهای منوی Start رو باز می‌کنه. **اجرای دستور شل دلخواه وجود نداره.**
 - اگه کاربر «همیشه» رو بزنه، مجوز اون ابزار (یا اون برنامه خاص) ذخیره می‌شه.
@@ -333,9 +365,10 @@ pub trait Tool: Send + Sync {
   اگر ساعات سکوت                  → رد
   اگر برنامه تمام‌صفحه یا Focus Assist (SHQueryUserNotificationState) → رد
   اگر سهمیه ساعتی یا روزانه پر شده → رد
+  اگر Ollama در دسترس نیست         → پیام آفلاین از پیش نوشته‌شده (بدون AI)
   تریگرها رو بررسی کن:
-    - first_of_day    (اولین فعالیت امروز)
-    - welcome_back    (GetLastInputInfo: بیکاری بیشتر از ۳۰ دقیقه و حالا برگشته)
+    - first_of_day    (اولین فعالیت امروز)          → wave
+    - welcome_back    (بیکاری بیشتر از ۳۰ دقیقه و حالا برگشته) → wave
     - long_session    (بیشتر از ۲ ساعت فعالیت بدون وقفه)
     - musing          (فقط سطح «زیاد»، تصادفی)
   تریگر برنده → درخواست کوتاه به AI → emit("proactive_message")
@@ -348,17 +381,19 @@ pub trait Tool: Send + Sync {
 | معمولی | ۸ |
 | زیاد | ۱۵ |
 
-> یادآوری‌ها همیشه نمایش داده می‌شن، صرف‌نظر از سطح Proactive (به جز ساعات سکوت، که در اون صورت فقط نوتیفیکیشن ویندوز نشون داده می‌شه).
+> یادآوری‌ها همیشه نمایش داده می‌شن، صرف‌نظر از سطح Proactive (به جز ساعات سکوت، که در اون صورت فقط نوتیفیکیشن ویندوز نشون داده می‌شه). تمام‌صفحه بودن یه برنامه (مثلاً بازی) یعنی GPU سرش شلوغه، پس پیام‌های Proactive (که مدل AI رو بیدار می‌کنن) هم متوقف می‌شن.
 
 ---
 
 ## 📦 وابستگی‌های اصلی
 
-**Rust:** `tauri` v2، `reqwest` (stream، rustls)، `eventsource-stream`، `tokio`، `serde`/`serde_json`، `rusqlite` (bundled)، `keyring`، `windows` (Win32 API)، `chrono`، `anyhow`/`thiserror`
+**Rust:** `tauri` v2، `reqwest` (stream)، `tokio` + `tokio-util` (codec خط‌به‌خط برای NDJSON، CancellationToken)، `serde`/`serde_json`، `rusqlite` (bundled)، `windows` (Win32 API)، `chrono`، `anyhow`/`thiserror`، `async-trait`
 
 **پلاگین‌های Tauri:** `global-shortcut`، `single-instance`، `autostart`، `notification`، `opener`، `window-state`، `updater`، tray (داخلی v2)
 
-**Frontend:** `svelte` 5، `vite`، `typescript`، `@tauri-apps/api` v2، `pixi.js` v8، `untitled-pixi-live2d-engine`، فونت `Vazirmatn`
+**Frontend:** `svelte` 5، `vite`، `typescript`، `@tauri-apps/api` v2، `pixi.js` v8، `pixi-filters` (Glow)، فونت `Vazirmatn`
+
+**ابزارهای asset (فقط برای توسعه):** Python 3.10+، `pillow`، `numpy`، `scipy` (`tools/requirements.txt`)
 
 ---
 
@@ -368,8 +403,7 @@ pub trait Tool: Send + Sync {
 2. Node.js 20+ و pnpm
 3. Visual Studio Build Tools (Desktop development with C++)
 4. WebView2 (روی ویندوز ۱۰ و ۱۱ از قبل نصبه)
-5. دانلود `live2dcubismcore.min.js` و قراردادنش در `public/live2d/`
-6. دانلود یه مدل نمونه Live2D و قراردادنش در `models/samples/`
+5. [Ollama](https://ollama.com) + حداقل یه مدل (`ollama pull <model>`)
 
 ```bash
 pnpm install

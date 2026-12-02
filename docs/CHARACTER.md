@@ -2,8 +2,9 @@
 
 ## ظاهر
 
-مرجع اصلی: [`assets/reference/aura-character-sheet.png`](../assets/reference/aura-character-sheet.png)
-مرجع ثانویه (پروفایل تلگرام): [`assets/reference/aura-profile.jpg`](../assets/reference/aura-profile.jpg)
+- **ظاهر داخل اپ:** انیمیشن‌های [`public/sprites/aura/`](../public/sprites/aura/) (بخش «احساسات و انیمیشن‌ها» پایین‌تر)
+- **مرجع طراحی:** [`assets/reference/aura-character-sheet.png`](../assets/reference/aura-character-sheet.png)
+- **مرجع ثانویه (پروفایل تلگرام):** [`assets/reference/aura-profile.jpg`](../assets/reference/aura-profile.jpg)
 
 | ویژگی | توضیح |
 |---|---|
@@ -82,37 +83,44 @@
 
 | ورودی | اثر |
 |---|---|
-| تگ‌های احساس پیام‌های اخیر | حالت پیش‌فرض صورت در زمان بیکاری |
-| ساعت روز | بعد از ساعت ۱ شب کمی خواب‌آلود (`sleepy` در Idle) |
-| مدت بیکاری | بعد از مدت طولانی، حالت «فکر کردن» یا «خواب‌آلود» |
-| خطای اتصال | حالت `offline` برای هاله، با یه جمله کوتاه |
+| تگ‌های احساس پیام‌های اخیر | رنگ هاله در حالت استراحت |
+| ساعت روز | بعد از ساعت ۱ شب کمی خواب‌آلود (هاله `sleepy`؛ انیمیشن `sleepy` از دسته ۲) |
+| مدت بیکاری | بعد از مدت طولانی، حرکت گاه‌به‌گاه کمتر می‌شه و هاله کم‌نورتر |
+| خطای اتصال | انیمیشن `error` + هاله `offline`، با یه جمله کوتاه |
 
 Mood به‌مرور (حدود ۱۰ دقیقه) به `neutral` برمی‌گرده.
 
 ---
 
-## 🎭 احساسات و تگ‌ها
+## 🎭 احساسات و انیمیشن‌ها
 
-Aura احساسش رو با تگ‌های درون‌متنی مشخص می‌کنه. این تگ‌ها توسط `emotionParser` از متن حذف می‌شن و به مدل Live2D اعمال می‌شن.
+Aura احساسش رو با تگ‌های درون‌متنی مشخص می‌کنه. `emotionParser` این تگ‌ها رو از متن حذف می‌کنه و به Animation Director می‌ده ([ARCHITECTURE.md](ARCHITECTURE.md#-animation-director)).
 
 ```
 [[emo:smirk]] باز هم ساعت سه صبح بیداری؟ [[emo:neutral]] برو بخواب.
 ```
 
-| تگ | حالت | معادل در شیت |
-|---|---|---|
-| `neutral` | آروم و کمی سرد (پیش‌فرض) | ردیف ۱، تصویر ۱ |
-| `smile` | لبخند ملایم | ردیف ۲، تصویر ۳ (چشم بسته لبخند) |
-| `smirk` | نیم‌لبخند شیطون | *(نیاز به طراحی)* |
-| `wink` | چشمک | ردیف ۱، تصویر ۳ |
-| `surprised` | متعجب | ردیف ۱، تصویر ۴ |
-| `sad` | ناراحت | ردیف ۲، تصویر ۴ |
-| `annoyed` | کمی اذیت‌شده | ردیف ۱، تصویر ۲ |
-| `shy` | خجالت (سرخی گونه) | *(نیاز به لایه blush)* |
-| `sleepy` | خواب‌آلود | ردیف ۲، تصویر ۲ |
-| `thinking` | فکر کردن، نگاه به بالا | ردیف ۲، تصویر ۱ |
+`emotionMap.ts` هر تگ رو به یه انیمیشن (یک دور، قبل از `talk`) و یه حالت هاله نگاشت می‌کنه. تگ‌هایی که هنوز انیمیشن ندارن، به نزدیک‌ترین انیمیشن موجود یا فقط به رنگ هاله نگاشت می‌شن.
 
-**تگ‌های جانبی:** `[[aff:+1]]` / `[[aff:-1]]` و `[[motion:Greet]]`
+| تگ | حالت | انیمیشن (دسته ۱) | هاله | بعد از دسته ۲ |
+|---|---|---|---|---|
+| `neutral` | آروم و کمی سرد (پیش‌فرض) | — (مستقیم `talk`) | `calm` | |
+| `smile` | لبخند ملایم | `happy` | `happy` | |
+| `happy` | خوشحال | `happy` | `happy` | |
+| `smirk` | نیم‌لبخند شیطون | — | `happy` | |
+| `wink` | چشمک | — | `happy` | |
+| `sad` | ناراحت | `sad` | `calm` (کم‌نور) | |
+| `thinking` | فکر کردن | `thinking` | `thinking` | |
+| `annoyed` | کمی اذیت‌شده | — | `annoyed` | `annoyed` |
+| `surprised` | متعجب | — | `happy` | `surprised` |
+| `shy` | خجالت | — | `happy` | `shy` |
+| `sleepy` | خواب‌آلود | — | `sleepy` | `sleepy` |
+
+**انیمیشن‌های وضعیتی** (بدون تگ، از رفتار اپ): `listening` موقع تایپ کاربر، `thinking` موقع انتظار، `talk` موقع استریم، `wave` برای سلام، `error` برای خطا.
+
+**تگ‌های جانبی:** `[[aff:+1]]` / `[[aff:-1]]` و `[[act:wave]]` (اجرای مستقیم یه انیمیشن، مثلاً وقتی خداحافظی می‌کنه)
+
+> مدل‌های لوکال کوچیک گاهی تگ‌ها رو اشتباه می‌نویسن (`[emo:smile]`، `[[smile]]`، `[[emo: Smile ]]`). پارسر این حالت‌ها رو هم قبول می‌کنه و هر چیزی بین `[[` و `]]` رو از متن نمایشی حذف می‌کنه.
 
 ---
 
@@ -159,8 +167,9 @@ and a white holographic coat decorated with crystals.
 
 # Expressions
 Begin every reply with exactly one emotion tag, and change it mid-reply when your feeling shifts:
-[[emo:neutral]] [[emo:smile]] [[emo:smirk]] [[emo:wink]] [[emo:surprised]]
+[[emo:neutral]] [[emo:smile]] [[emo:happy]] [[emo:smirk]] [[emo:wink]] [[emo:surprised]]
 [[emo:sad]] [[emo:annoyed]] [[emo:shy]] [[emo:sleepy]] [[emo:thinking]]
+To wave (greeting or goodbye), add [[act:wave]].
 If the user was notably kind, or notably rude, you may append [[aff:+1]] or [[aff:-1]] at the very end.
 Use these sparingly and honestly.
 

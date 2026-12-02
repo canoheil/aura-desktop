@@ -7,13 +7,13 @@ build/
 src-tauri/target/
 src-tauri/gen/
 
-# Live2D proprietary runtime (download manually from live2d.com)
-public/live2d/live2dcubismcore*.js
+# Python (tools/)
+__pycache__/
+.venv/
 
-# Third-party / sample Live2D models (licensed separately)
-models/*
-!models/aura/
-!models/README.md
+# Raw asset bundles (source of truth lives on Google Drive; import with tools/import_sprites.py)
+*.zip
+google_drive/
 
 # Editor & OS
 .vscode/*
