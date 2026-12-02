@@ -45,6 +45,7 @@ Aura یه موجود آسمانی با موهای لاوندری، چشم‌ها
 | [docs/CHARACTER.md](docs/CHARACTER.md) | شخصیت، System Prompt، احساسات، صمیمیت و هاله |
 | [docs/SPRITES.md](docs/SPRITES.md) | انیمیشن‌ها، قوانین پخش، مسیر وارد کردن انیمیشن جدید، QA |
 | [docs/AI_PROVIDERS.md](docs/AI_PROVIDERS.md) | اتصال به Ollama، انتخاب مدل، مدیریت خطا |
+| [docs/LIVING.md](docs/LIVING.md) | آینده: Aura زنده (زندگی وقتی نیستی، آگاهی از سیستم، دیدن صفحه) |
 
 ## ساختار
 

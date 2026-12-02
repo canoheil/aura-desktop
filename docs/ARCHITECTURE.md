@@ -72,7 +72,8 @@ aura-desktop/
 │   │   │   ├── router.rs       # انتخاب ابزارها بر اساس کلمات کلیدی (حالت فشرده)
 │   │   │   └── builtin/        # reminder، open، notes، memory، system_info، read_clipboard
 │   │   ├── proactive/
-│   │   │   ├── engine.rs
+│   │   │   ├── engine.rs       # Behavior Engine: رفتار / جمله آماده / پیام AI
+│   │   │   ├── sensors/        # idle، clock، fullscreen (بعداً: app، media، vision)
 │   │   │   └── triggers.rs
 │   │   └── window/
 │   │       └── click_through.rs
@@ -490,6 +491,8 @@ pub trait Tool: Send + Sync {
 ---
 
 ## 🗨️ موتور Proactive
+
+> از اول روی **Sensorها** ساخته می‌شه (`trait Sensor`، رویداد `SensorEvent`). نسخه ۱ فقط حس‌های `idle`، `clock` و `fullscreen` رو داره. حس‌های بعدی (برنامه فعال، موسیقی، vision) در [LIVING.md](LIVING.md) هستن.
 
 ```
 هر ۱ دقیقه:
