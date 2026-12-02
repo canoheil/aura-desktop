@@ -7,6 +7,9 @@ build/
 src-tauri/target/
 src-tauri/gen/
 
+# Agent scratch files
+.arena/
+
 # Python (tools/)
 __pycache__/
 .venv/

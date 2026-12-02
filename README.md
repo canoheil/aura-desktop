@@ -50,12 +50,29 @@ Aura یه موجود آسمانی با موهای لاوندری، چشم‌ها
 ## ساختار
 
 ```
+src/                   فرانت‌اند (Svelte 5 + PixiJS): کاراکتر، Director، هاله، دیباگ
+src-tauri/             بک‌اند Rust (Tauri v2): پنجره، Tray، click-through، تنظیمات
 public/sprites/aura/   فریم‌های انیمیشن + manifest.json
-tools/                 import_sprites.py · despill.py  (آماده‌سازی asset)
+tools/                 import_sprites.py · despill.py · make_icon.py  (آماده‌سازی asset)
 assets/reference/      شیت کاراکتر
 docs/                  داکیومنت‌ها و بررسی‌ها
 ```
 
 ## وضعیت
 
-🟣 **فاز ۰: طراحی و آماده‌سازی** (انجام شد، انیمیشن‌های دسته ۱ آماده‌ست). مرحله بعد: **فاز ۱** (اسکلت اپ و بدن Aura).
+🟣 **فاز ۰: طراحی و آماده‌سازی** انجام شد.
+🟣 **فاز ۱: اسکلت و بدن** کدش نوشته شده و تست شده؛ مونده تست دستی روی ویندوز.
+
+## اجرا (ویندوز)
+
+پیش‌نیازها: [Rust](https://rustup.rs) (۱.۹۲ به بالا)، Node.js 20 به بالا، pnpm 10 (`npm i -g pnpm@10`)، و WebView2 (روی ویندوز ۱۰/۱۱ معمولاً هست).
+
+```powershell
+pnpm install
+pnpm tauri dev                      # اجرای اپ
+$env:AURA_DEBUG=1; pnpm tauri dev   # همراه پنل دیباگ
+pnpm tauri build                    # ساخت نصاب (src-tauri/target/release/bundle/nsis/)
+```
+
+فقط فرانت‌اند توی مرورگر (بدون Rust، با پنل دیباگ): `pnpm dev` و بعد `http://localhost:1420`.
+تست‌ها: `pnpm check` · `pnpm test` · `cd src-tauri && cargo test`
