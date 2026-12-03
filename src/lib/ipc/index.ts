@@ -11,6 +11,7 @@ export const EVENTS = {
   cursor: 'aura://cursor',
   scale: 'aura://scale',
   visibility: 'aura://visibility',
+  openChat: 'aura://open-chat',
 } as const;
 
 export interface AppState {

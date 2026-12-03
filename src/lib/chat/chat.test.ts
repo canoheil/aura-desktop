@@ -1,0 +1,213 @@
+// The chat controller's turn flow against a scripted backend: what Aura does and what the bubble shows.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChatEvent } from '../ipc/chat';
+
+const backend = vi.hoisted(() => ({
+  sends: [] as { text: string; emit: (e: ChatEvent) => void }[],
+  reachable: true,
+}));
+
+vi.mock('../ipc/chat', () => ({
+  chatSend: vi.fn(async (text: string, emit: (e: ChatEvent) => void) => {
+    backend.sends.push({ text, emit });
+  }),
+  chatCancel: vi.fn(async () => {}),
+  historyList: vi.fn(async () => []),
+  historyClear: vi.fn(async () => {}),
+  aiStatus: vi.fn(async () => ({ reachable: backend.reachable, version: '0.40.19', baseUrl: 'http://127.0.0.1:11434', model: '', error: null })),
+}));
+
+const { ChatController } = await import('./chat.svelte');
+const { STRINGS } = await import('./lang');
+
+let calls: string[];
+let chat: InstanceType<typeof ChatController>;
+
+function make(): InstanceType<typeof ChatController> {
+  return new ChatController({
+    setBase: (s) => calls.push(`base:${s}`),
+    play: (a) => calls.push(`play:${a}`),
+    greet: () => calls.push('greet'),
+    error: () => calls.push('error'),
+    setHalo: (h) => calls.push(`halo:${h}`),
+  });
+}
+
+function send(text: string): (e: ChatEvent) => void {
+  chat.draft = text;
+  chat.send();
+  return backend.sends[backend.sends.length - 1].emit;
+}
+
+beforeEach(() => {
+  vi.stubGlobal('window', globalThis);
+  vi.stubGlobal('navigator', { language: 'en-US', languages: ['en-US'] });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
+  // No rAF in node: 60 fps frames on the fake clock.
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 16));
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  backend.sends.length = 0;
+  backend.reachable = true;
+  calls = [];
+  chat = make();
+});
+
+afterEach(() => {
+  chat.dispose();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe('ChatController', () => {
+  it('listens while typing and rests after a pause', () => {
+    chat.draft = 'سل';
+    chat.onDraftInput();
+    expect(calls).toEqual(['base:listening']);
+    vi.advanceTimersByTime(1900);
+    expect(calls).toEqual(['base:listening', 'base:idle']);
+  });
+
+  it('runs a whole turn: think → talk with emotion → rest, then fades', () => {
+    const emit = send('سلام داش');
+    expect(chat.lang).toBe('fa');
+    expect(chat.phase).toBe('waiting');
+    expect(chat.draft).toBe('');
+    expect(calls).toEqual(['base:thinking', 'halo:thinking']);
+
+    emit({ type: 'start', messageId: 'm1', model: 'gemma4:e2b' });
+    emit({ type: 'delta', text: '[[emo:hap' });
+    expect(chat.phase).toBe('waiting'); // nothing visible yet
+    emit({ type: 'delta', text: 'py]] سلام! ' });
+    expect(chat.phase).toBe('streaming');
+    expect(calls).toContain('play:happy');
+    expect(calls).toContain('base:talk');
+    expect(calls).toContain('halo:speaking');
+    emit({ type: 'delta', text: '[[emo:smile]] خوبی؟' });
+    emit({ type: 'done', reason: 'stop', usage: { prompt: 900, completion: 20 } });
+    expect(chat.bubble?.typing).toBe(true); // still revealing
+
+    vi.advanceTimersByTime(1500);
+    expect(chat.phase).toBe('idle');
+    expect(chat.bubble).toEqual({ text: 'سلام! خوبی؟', typing: false, note: null, error: false });
+    expect(calls.filter((c) => c.startsWith('play:'))).toEqual(['play:happy']); // one animation per reply
+    expect(calls.slice(-2)).toEqual(['base:idle', 'halo:happy']);
+    expect(chat.model).toBe('gemma4:e2b');
+
+    vi.advanceTimersByTime(8000);
+    expect(calls[calls.length - 1]).toBe('halo:calm');
+    vi.advanceTimersByTime(30_000);
+    expect(chat.bubble).toBeNull();
+  });
+
+  it('keeps the bubble while it is hovered', () => {
+    const emit = send('hi');
+    emit({ type: 'delta', text: 'Hey.' });
+    emit({ type: 'done', reason: 'stop', usage: null });
+    vi.advanceTimersByTime(500);
+    let hovered = true;
+    chat.isBubbleHovered = () => hovered;
+    vi.advanceTimersByTime(60_000);
+    expect(chat.bubble?.text).toBe('Hey.');
+    hovered = false;
+    vi.advanceTimersByTime(2100);
+    expect(chat.bubble).toBeNull();
+  });
+
+  it('says it is waking up when the first word takes long (model loading)', () => {
+    const emit = send('hello');
+    vi.advanceTimersByTime(8100);
+    expect(chat.bubble?.note).toBe(STRINGS.en.wakingUp);
+    expect(chat.bubble?.typing).toBe(true);
+    emit({ type: 'delta', text: 'Morning!' });
+    expect(chat.bubble?.note).toBeNull();
+  });
+
+  it('waves on [[act:wave]] and appends … when cut by the token cap', () => {
+    const emit = send('hi');
+    emit({ type: 'delta', text: '[[act:wave]] Hi there' });
+    emit({ type: 'done', reason: 'length', usage: null });
+    vi.advanceTimersByTime(2000);
+    expect(calls).toContain('greet');
+    expect(chat.bubble?.text).toBe('Hi there …');
+  });
+
+  it('notes an incomplete reply', () => {
+    const emit = send('hi');
+    emit({ type: 'delta', text: 'Well, the thing is' });
+    emit({ type: 'done', reason: 'incomplete', usage: null });
+    vi.advanceTimersByTime(2000);
+    expect(chat.bubble?.note).toBe(STRINGS.en.err.incomplete);
+  });
+
+  it('goes offline when Ollama is unreachable, and back when it answers', () => {
+    const emit = send('hi');
+    emit({ type: 'error', kind: 'unreachable', message: 'connection refused' });
+    expect(calls).toContain('error');
+    expect(chat.online).toBe(false);
+    expect(chat.phase).toBe('idle');
+    expect(chat.bubble).toEqual({ text: STRINGS.en.err.unreachable, typing: false, note: null, error: true });
+    expect(calls[calls.length - 1]).toBe('halo:offline');
+
+    const emit2 = send('hi again');
+    emit2({ type: 'start', messageId: 'm2', model: 'gemma4:e2b' });
+    emit2({ type: 'delta', text: "I'm here." });
+    emit2({ type: 'done', reason: 'stop', usage: null });
+    vi.advanceTimersByTime(2000);
+    expect(chat.online).toBe(true);
+    expect(calls[calls.length - 1]).toBe('halo:calm');
+  });
+
+  it('keeps the partial text when stopped, and the error line as a note after partial text', () => {
+    let emit = send('tell me a story');
+    emit({ type: 'delta', text: 'Once upon a time' });
+    emit({ type: 'error', kind: 'cancelled', message: '' });
+    expect(chat.bubble).toEqual({ text: 'Once upon a time', typing: false, note: null, error: false });
+    expect(calls).not.toContain('error');
+
+    emit = send('again');
+    emit({ type: 'delta', text: 'There was' });
+    emit({ type: 'error', kind: 'timeout', message: 'no data for 120s' });
+    expect(chat.bubble).toEqual({ text: 'There was', typing: false, note: STRINGS.en.err.timeout, error: false });
+  });
+
+  it('ignores events of a reply that was replaced by a newer message', () => {
+    const first = send('one');
+    first({ type: 'delta', text: 'First answer' });
+    const second = send('two');
+    first({ type: 'delta', text: ' still going' });
+    first({ type: 'error', kind: 'cancelled', message: '' });
+    expect(chat.phase).toBe('waiting');
+    second({ type: 'delta', text: 'Second.' });
+    second({ type: 'done', reason: 'stop', usage: null });
+    vi.advanceTimersByTime(2000);
+    expect(chat.bubble?.text).toBe('Second.');
+  });
+
+  it('closes an empty reply cleanly', () => {
+    const emit = send('hi');
+    emit({ type: 'delta', text: '[[emo:shy]]' });
+    emit({ type: 'done', reason: 'stop', usage: null });
+    vi.advanceTimersByTime(100);
+    expect(chat.phase).toBe('idle');
+    expect(chat.bubble?.text).toBe(STRINGS.en.err.empty);
+  });
+
+  it('Esc closes the history first, then the box', () => {
+    chat.openInput();
+    chat.toggleHistory();
+    chat.escape();
+    expect([chat.inputOpen, chat.historyOpen]).toEqual([true, false]);
+    chat.escape();
+    expect(chat.inputOpen).toBe(false);
+  });
+
+  it('only closes on blur when nothing is typed', () => {
+    chat.openInput();
+    chat.draft = 'half a thought';
+    chat.blurred();
+    expect(chat.inputOpen).toBe(true);
+    chat.draft = '';
+    chat.blurred();
+    expect(chat.inputOpen).toBe(false);
+  });
+});

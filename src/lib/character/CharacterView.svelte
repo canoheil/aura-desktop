@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Mounts the sprite renderer and handles interaction: pixel click-through, drag-to-move, click reactions.
+  // Mounts the sprite renderer and handles interaction: pixel click-through, drag-to-move, clicks.
   import { onMount } from 'svelte';
   import { isTauri, onCursor, setClickThrough, startDragging } from '../ipc';
   import { SpriteRenderer } from './SpriteRenderer';
@@ -10,9 +10,13 @@
     clickThrough?: boolean;
     onready?: (renderer: SpriteRenderer) => void;
     onerror?: (error: unknown) => void;
+    /** A click (not a drag) on Aura. Default: she waves. */
+    onclick?: (region: 'head' | 'body') => void;
+    /** Other UI over the window that must catch the mouse (chat bubble, input), in window px. */
+    isInteractiveAt?: (x: number, y: number) => boolean;
   }
 
-  let { scale = 1, clickThrough = false, onready, onerror }: Props = $props();
+  let { scale = 1, clickThrough = false, onready, onerror, onclick, isInteractiveAt }: Props = $props();
 
   const DRAG_THRESHOLD_PX = 4;
 
@@ -29,8 +33,9 @@
   function updateHover(x: number, y: number): void {
     if (!renderer) return;
     overCharacter = renderer.isOpaqueAt(x, y);
-    if (clickThrough && ignoring === overCharacter) {
-      ignoring = !overCharacter;
+    const hit = overCharacter || (x >= 0 && (isInteractiveAt?.(x, y) ?? false));
+    if (clickThrough && ignoring === hit) {
+      ignoring = !hit;
       void setClickThrough(ignoring);
     }
   }
@@ -54,7 +59,9 @@
     press = null;
     if (!p || p.dragged || !renderer) return;
     const region = renderer.hitRegion(e.offsetX, e.offsetY);
-    if (region) renderer.director.greet(performance.now()); // phase 1: any click → wave (tap_head comes with batch 2)
+    if (!region) return;
+    if (onclick) onclick(region);
+    else renderer.director.greet(performance.now()); // (tap_head comes with batch 2)
   }
 
   function onPointerLeave(): void {

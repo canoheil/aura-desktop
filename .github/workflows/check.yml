@@ -50,7 +50,32 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: cargo test
         working-directory: src-tauri
-        run: cargo test
+        shell: bash
+        # Failing tests are surfaced as annotations (one per test, with its panic message) so they are
+        # readable from the run summary / API without downloading the raw log.
+        run: |
+          set +e
+          cargo test --color never 2>&1 | tee test.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            awk '
+              function emit() { if (buf != "") { n++; print buf; buf = "" } }
+              { gsub(/\r/, ""); gsub(/%/, "%25") }
+              /^---- .* stdout ----$/ { emit(); buf = $0; next }
+              /^failures:$/ || /^test result:/ { emit(); next }
+              buf != "" { buf = buf "%0A" $0 }
+              END { emit() }
+            ' test.log > failures.txt
+            i=0
+            while IFS= read -r block; do
+              i=$((i + 1))
+              if [ $i -le 10 ]; then echo "::error title=cargo test::$block"; else echo "::warning title=cargo test::$block"; fi
+            done < failures.txt
+            if [ $i -eq 0 ]; then
+              echo "::error title=cargo test (tail)::$(tail -n 40 test.log | sed 's/%/%25/g' | tr -d '\r' | awk '{printf "%s%%0A", $0}')"
+            fi
+          fi
+          exit "$status"
       - name: tauri build (NSIS installer)
         run: pnpm tauri build
       - uses: actions/upload-artifact@v7

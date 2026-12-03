@@ -1,0 +1,333 @@
+// Chat controller: owns the chat UI state and drives Aura while she listens, thinks and talks
+// (docs/ARCHITECTURE.md, "جریان یک پیام"):
+//
+//   typing in the box        → listening (back to rest 1.8 s after the last keystroke)
+//   message sent             → thinking (+ "waking up…" if the first word takes > 8 s: model loading)
+//   first visible text       → talk; the bubble types the reply at a readable pace
+//   [[emo:x]] / [[act:wave]] → one-shot animation + halo color (emotionMap.ts)
+//   reply revealed           → rest; the bubble stays for a reading time, then fades
+//   error                    → error animation + an in-character line; unreachable → offline halo
+import type { BaseState } from '../character/Director';
+import type { HaloState } from '../character/halo';
+import { aiStatus, chatCancel, chatSend, historyClear, historyList, type ChatEvent, type EndReason, type ErrorKind, type HistoryEntry } from '../ipc/chat';
+import { emotionReaction, type EmotionAction, type EmotionReaction } from './emotionMap';
+import { detectLang, STRINGS, systemLang, type Lang, type Strings } from './lang';
+import { errorLine, readingTimeMs } from './lines';
+import { TagStream, type Tag } from './tags';
+import { Typewriter } from './typewriter';
+
+export interface CharacterHooks {
+  setBase(state: BaseState): void;
+  play(action: EmotionAction): void;
+  greet(): void;
+  error(): void;
+  setHalo(state: HaloState): void;
+}
+
+export type Phase = 'idle' | 'waiting' | 'streaming';
+
+export interface Bubble {
+  text: string;
+  /** Text is still arriving or being revealed (shows the caret). */
+  typing: boolean;
+  /** Muted line under the text ("waking up…", "cut off"). */
+  note: string | null;
+  error: boolean;
+}
+
+export const MAX_INPUT = 2000;
+const LISTEN_IDLE_MS = 1800;
+const WAKING_MS = 8000;
+const STATUS_POLL_MS = 30_000;
+const MOOD_HOLD_MS = 8000;
+
+export class ChatController {
+  inputOpen = $state(false);
+  historyOpen = $state(false);
+  draft = $state('');
+  phase = $state<Phase>('idle');
+  bubble = $state<Bubble | null>(null);
+  history = $state<HistoryEntry[]>([]);
+  lang = $state<Lang>(systemLang());
+  /** null = not checked yet. */
+  online = $state<boolean | null>(null);
+  model = $state('');
+  /** Bumped to ask the input box to take focus. */
+  focusRequest = $state(0);
+  readonly t: Strings = $derived(STRINGS[this.lang]);
+
+  /** Set by the bubble component: is the pointer over it? (keeps it from fading while being read) */
+  isBubbleHovered: () => boolean = () => false;
+
+  private turn = 0;
+  private tags = new TagStream();
+  private writer = new Typewriter();
+  private streamDone = false;
+  private endReason: EndReason | null = null;
+  private reaction: EmotionReaction | null = null;
+  private raf = 0;
+  private lastFrame = 0;
+  private timers = { listen: 0, waking: 0, hide: 0, mood: 0, poll: 0 };
+  private disposed = false;
+
+  constructor(private readonly hooks: CharacterHooks) {}
+
+  start(): () => void {
+    void this.checkStatus();
+    this.timers.poll = window.setInterval(() => void this.checkStatus(), STATUS_POLL_MS);
+    return () => this.dispose();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const t of Object.values(this.timers)) {
+      clearTimeout(t);
+      clearInterval(t);
+    }
+    cancelAnimationFrame(this.raf);
+  }
+
+  // ───────────────────────────── input box ─────────────────────────────
+
+  openInput(): void {
+    this.inputOpen = true;
+    this.focusRequest++;
+    if (this.online === false) void this.checkStatus();
+  }
+
+  closeInput(): void {
+    this.inputOpen = false;
+    this.historyOpen = false;
+    this.stopListening();
+  }
+
+  toggleInput(): void {
+    if (this.inputOpen) this.closeInput();
+    else this.openInput();
+  }
+
+  /** Esc: close the history panel first, then the box. */
+  escape(): void {
+    if (this.historyOpen) this.historyOpen = false;
+    else this.closeInput();
+  }
+
+  /** The window lost focus (user clicked elsewhere): tidy up unless something is in progress. */
+  blurred(): void {
+    if (!this.draft.trim()) this.closeInput();
+  }
+
+  onDraftInput(): void {
+    clearTimeout(this.timers.listen);
+    if (!this.draft.trim()) return this.stopListening();
+    if (this.phase !== 'idle') return;
+    this.hooks.setBase('listening');
+    this.timers.listen = window.setTimeout(() => this.stopListening(), LISTEN_IDLE_MS);
+  }
+
+  private stopListening(): void {
+    clearTimeout(this.timers.listen);
+    if (this.phase === 'idle') this.hooks.setBase('idle');
+  }
+
+  // ───────────────────────────── a turn ─────────────────────────────
+
+  send(): void {
+    const text = this.draft.trim().slice(0, MAX_INPUT);
+    if (!text) return;
+    this.draft = '';
+    this.lang = detectLang(text) ?? this.lang;
+    clearTimeout(this.timers.listen);
+    if (this.phase !== 'idle') this.writer.finishNow(); // the running reply is replaced (Rust cancels it)
+
+    const id = ++this.turn;
+    this.tags = new TagStream();
+    this.writer = new Typewriter();
+    this.streamDone = false;
+    this.endReason = null;
+    this.reaction = null;
+    clearTimeout(this.timers.hide);
+    clearTimeout(this.timers.mood);
+    this.bubble = null;
+    this.phase = 'waiting';
+    this.hooks.setBase('thinking');
+    this.hooks.setHalo('thinking');
+    clearTimeout(this.timers.waking);
+    this.timers.waking = window.setTimeout(() => {
+      if (id === this.turn && this.phase === 'waiting') this.bubble = { text: '', typing: true, note: this.t.wakingUp, error: false };
+    }, WAKING_MS);
+
+    chatSend(text, (e) => this.onEvent(id, e)).catch((err) => this.onEvent(id, { type: 'error', kind: 'provider', message: String(err) }));
+    if (this.historyOpen) void this.refreshHistory();
+  }
+
+  cancel(): void {
+    void chatCancel();
+  }
+
+  private onEvent(id: number, e: ChatEvent): void {
+    if (id !== this.turn || this.disposed) return; // a replaced turn
+    switch (e.type) {
+      case 'start':
+        this.model = e.model;
+        this.online = true; // it answered: back online even before the next status poll
+        break;
+      case 'thinking':
+        break; // already thinking
+      case 'delta':
+        this.onText(this.tags.push(e.text));
+        break;
+      case 'history_trimmed':
+        console.info(`[aura] ${e.dropped} old messages left the model's context window`);
+        break;
+      case 'done':
+        this.onText(this.tags.flush());
+        this.streamDone = true;
+        this.endReason = e.reason;
+        if (e.reason === 'length') this.writer.push(' …');
+        if (this.phase === 'waiting') this.beginTalking(); // empty reply: still close the turn cleanly
+        this.runLoop();
+        void this.refreshHistory();
+        break;
+      case 'error':
+        this.onError(e.kind, e.message);
+        break;
+    }
+  }
+
+  private onText({ text, tags }: { text: string; tags: Tag[] }): void {
+    for (const tag of tags) this.onTag(tag);
+    if (!text) return;
+    if (this.phase === 'waiting') this.beginTalking();
+    this.writer.push(text);
+    this.runLoop();
+  }
+
+  private onTag(tag: Tag): void {
+    if (tag.kind === 'act' && tag.value === 'wave') return this.hooks.greet();
+    if (tag.kind !== 'emo') return;
+    const r = emotionReaction(tag.value);
+    if (!this.reaction && r.action) this.hooks.play(r.action); // one animation per reply, the first feeling
+    this.reaction = r; // the halo follows the latest one
+  }
+
+  private beginTalking(): void {
+    clearTimeout(this.timers.waking);
+    this.phase = 'streaming';
+    this.hooks.setBase('talk');
+    this.hooks.setHalo('speaking');
+    this.bubble = { text: '', typing: true, note: null, error: false };
+  }
+
+  /** Reveals text frame by frame; ends the turn once the stream is done and everything is visible. */
+  private runLoop(): void {
+    if (this.raf) return;
+    this.lastFrame = performance.now();
+    const step = (now: number) => {
+      this.raf = 0;
+      if (this.disposed) return;
+      const dt = now - this.lastFrame;
+      this.lastFrame = now;
+      if (this.writer.tick(dt) && this.bubble) this.bubble.text = this.writer.text;
+      if (this.writer.caughtUp && this.streamDone) return this.finishTurn();
+      if (!this.writer.caughtUp) this.raf = requestAnimationFrame(step); // else: woken again by the next push / done
+    };
+    this.raf = requestAnimationFrame(step);
+  }
+
+  private finishTurn(): void {
+    const text = this.writer.text.trim();
+    const note = this.endReason === 'incomplete' ? this.t.err.incomplete : null;
+    this.bubble = { text: text || this.t.err.empty, typing: false, note, error: false };
+    this.endTurn(this.reaction?.halo ?? 'calm');
+  }
+
+  private onError(kind: ErrorKind, message: string): void {
+    clearTimeout(this.timers.waking);
+    this.writer.finishNow();
+    const partial = this.writer.text.trim();
+    if (kind === 'cancelled') {
+      this.bubble = partial ? { text: partial, typing: false, note: null, error: false } : null;
+      this.endTurn('calm');
+      void this.refreshHistory();
+      return;
+    }
+    console.warn(`[aura] chat error (${kind}): ${message}`);
+    this.hooks.error();
+    const line = errorLine(this.t, kind, message, this.model);
+    this.bubble = partial ? { text: partial, typing: false, note: line, error: false } : { text: line, typing: false, note: null, error: true };
+    if (kind === 'unreachable') this.online = false;
+    this.endTurn('calm');
+    void this.refreshHistory();
+  }
+
+  private endTurn(mood: HaloState): void {
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    this.phase = 'idle';
+    this.streamDone = true;
+    this.hooks.setBase(this.draft.trim() ? 'listening' : 'idle');
+    this.applyHalo(mood);
+    if (mood !== 'calm') {
+      clearTimeout(this.timers.mood);
+      this.timers.mood = window.setTimeout(() => this.phase === 'idle' && this.applyHalo('calm'), MOOD_HOLD_MS);
+    }
+    this.scheduleHide(readingTimeMs(this.bubble?.text.length ?? 0));
+  }
+
+  /** Resting halo: offline wins while Ollama is unreachable. */
+  private applyHalo(mood: HaloState): void {
+    this.hooks.setHalo(this.online === false ? 'offline' : mood);
+  }
+
+  private scheduleHide(ms: number): void {
+    clearTimeout(this.timers.hide);
+    if (!this.bubble) return;
+    this.timers.hide = window.setTimeout(() => {
+      if (this.phase !== 'idle') return;
+      if (this.isBubbleHovered()) return this.scheduleHide(2000);
+      this.bubble = null;
+    }, ms);
+  }
+
+  dismissBubble(): void {
+    clearTimeout(this.timers.hide);
+    if (this.phase === 'idle') this.bubble = null;
+  }
+
+  // ───────────────────────────── history & status ─────────────────────────────
+
+  toggleHistory(): void {
+    this.historyOpen = !this.historyOpen;
+    if (this.historyOpen) void this.refreshHistory();
+  }
+
+  async refreshHistory(): Promise<void> {
+    try {
+      this.history = await historyList();
+    } catch (e) {
+      console.warn('[aura] history_list failed', e);
+    }
+  }
+
+  async clearHistory(): Promise<void> {
+    await historyClear();
+    this.turn++; // ignore events of a reply that was running
+    this.writer.finishNow();
+    this.bubble = null;
+    if (this.phase !== 'idle') this.endTurn('calm');
+    this.history = [];
+  }
+
+  async checkStatus(): Promise<void> {
+    try {
+      const s = await aiStatus();
+      const was = this.online;
+      this.online = s.reachable;
+      if (s.model) this.model = s.model;
+      if (was !== this.online && this.phase === 'idle') this.applyHalo('calm');
+    } catch (e) {
+      console.warn('[aura] ai_status failed', e);
+    }
+  }
+}
