@@ -4,11 +4,12 @@
 
 // Tauri's CSP forbids eval; this swaps Pixi's generated shader/uniform code for eval-free versions.
 import 'pixi.js/unsafe-eval';
-import { Application, Container, ImageSource, Sprite, Texture } from 'pixi.js';
+import { Application, Container, Sprite } from 'pixi.js';
 import { ambientAt } from './ambient';
 import { Director, type DirectorOutput } from './Director';
 import { Halo, type HaloState } from './halo';
-import { buildMask, maskHit, type AlphaMask } from './hitmask';
+import { maskHit } from './hitmask';
+import { loadFrame, type LoadedFrame } from './textures';
 import {
   BODY_HEIGHT,
   FEET_FROM_BOTTOM,
@@ -27,10 +28,6 @@ export interface RendererOptions {
   maxFps?: number;
 }
 
-interface LoadedFrame {
-  texture: Texture;
-  mask: AlphaMask;
-}
 
 interface Shown {
   action: string;
@@ -279,25 +276,4 @@ export class SpriteRenderer implements DirectorOutput {
 
 function clampScale(s: number): number {
   return Number.isFinite(s) ? Math.min(MAX_SCALE, Math.max(MIN_SCALE, s)) : 1;
-}
-
-async function loadFrame(url: string): Promise<LoadedFrame> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status} loading ${url}`);
-  // Straight (non-premultiplied) pixels: exact alpha for the mask; Pixi premultiplies on upload.
-  const bitmap = await createImageBitmap(await res.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
-  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('2D canvas unavailable');
-  ctx.drawImage(bitmap, 0, 0);
-  const mask = buildMask(ctx.getImageData(0, 0, bitmap.width, bitmap.height).data, bitmap.width, bitmap.height);
-  const texture = new Texture({
-    source: new ImageSource({
-      resource: bitmap,
-      alphaMode: 'premultiply-alpha-on-upload',
-      autoGenerateMipmaps: true, // clean downscaling at 50–75% scale
-      scaleMode: 'linear',
-    }),
-  });
-  return { texture, mask };
 }
