@@ -17,10 +17,12 @@
   let fps = $state(0);
   let halo = $state<HaloState>('calm'); // Halo's initial state
   let loop = $state('');
+  let loaded = $state<string[]>([]); // renderer.isLoaded() is not reactive; refreshed by the timer
 
   const timer = setInterval(() => {
     snap = renderer.director.snapshot(performance.now());
     fps = Math.round(renderer.fps);
+    if (loaded.length < renderer.actions.length) loaded = renderer.actions.filter((a) => renderer.isLoaded(a));
   }, 200);
   onDestroy(() => clearInterval(timer));
 
@@ -50,7 +52,7 @@
     <select bind:value={loop} onchange={() => renderer.director.debugLoop(loop || null, now())}>
       <option value="">— normal —</option>
       {#each renderer.actions as a (a)}
-        <option value={a}>{a}{renderer.isLoaded(a) ? '' : ' (loading)'}</option>
+        <option value={a}>{a}{loaded.includes(a) ? '' : ' (loading)'}</option>
       {/each}
     </select>
   </section>

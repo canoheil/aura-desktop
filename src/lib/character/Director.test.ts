@@ -13,10 +13,11 @@ const actions = {
   error: clip(2, false),
 };
 
-type Cmd = [string, string, number];
+type Cmd = [string, string, number] | [string, string, number, number];
 
 function setup(extra: Partial<DirectorOptions> = {}) {
   const log: Cmd[] = [];
+  const fadeMs: number[] = [];
   const d = new Director(
     {
       actions,
@@ -28,14 +29,17 @@ function setup(extra: Partial<DirectorOptions> = {}) {
     },
     {
       show: (a, f) => log.push(['show', a, f]),
-      crossfade: (a, f) => log.push(['fade', a, f]),
+      crossfade: (a, f, ms) => {
+        log.push(['fade', a, f]);
+        fadeMs.push(ms);
+      },
     },
   );
   d.start(0);
   const tick = (from: number, to: number, step = 10) => {
     for (let t = from; t <= to; t += step) d.update(t);
   };
-  return { d, log, tick, last: () => log[log.length - 1] };
+  return { d, log, fadeMs, tick, last: () => log[log.length - 1] };
 }
 
 describe('Director: rest & accent', () => {
@@ -50,11 +54,11 @@ describe('Director: rest & accent', () => {
     tick(0, 990);
     expect(log.length).toBe(1); // no boil: nothing shown while resting
     tick(1000, 1390);
-    expect(log.map((c) => c[2])).toEqual([0, 1, 2, 3]); // accent: frames 1..3 (frame 0 already visible)
+    expect(log.map((c) => c[2])).toEqual([0, 1, 2, 3]); // accent: frames 1..3 (frame 0 already visible, no fade)
     expect(d.snapshot(1390).kind).toBe('accent');
     tick(1400, 1410);
     expect(d.snapshot(1410).kind).toBe('rest');
-    expect(log[log.length - 1]).toEqual(['show', 'idle', 0]); // seamless loop clip → hard cut back
+    expect(log[log.length - 1]).toEqual(['fade', 'idle', 0]); // every return to rest crossfades
   });
 
   it('reschedules the next accent after returning to rest', () => {
@@ -70,10 +74,11 @@ describe('Director: rest & accent', () => {
 });
 
 describe('Director: base states', () => {
-  it('starts a base loop instantly from rest (hard cut, frame 0)', () => {
-    const { d, last } = setup();
+  it('starts a base loop at once from rest, with a crossfade', () => {
+    const { d, last, fadeMs } = setup();
     d.setBase('listening', 50);
-    expect(last()).toEqual(['show', 'listening', 0]);
+    expect(last()).toEqual(['fade', 'listening', 0]);
+    expect(fadeMs).toEqual([200]); // default crossfade length
   });
 
   it('crossfades between base loops (thinking → talk)', () => {
@@ -98,9 +103,9 @@ describe('Director: base states', () => {
     d.setBase('idle', 120);
     tick(130, 290);
     expect(last()).toEqual(['show', 'talk', 2]); // still finishing the cycle
+    expect(log.filter((c) => c[0] === 'fade').length).toBe(1); // only the fade into talk so far
     tick(300, 310);
-    expect(last()).toEqual(['show', 'idle', 0]);
-    expect(log.some((c) => c[0] === 'fade')).toBe(false);
+    expect(last()).toEqual(['fade', 'idle', 0]);
   });
 
   it('cancels a pending return-to-rest when a new base arrives', () => {
@@ -124,11 +129,11 @@ describe('Director: one-shots', () => {
   it('plays a one-shot instantly from rest and returns to rest', () => {
     const { d, tick, last } = setup();
     d.greet(100);
-    expect(last()).toEqual(['show', 'wave', 0]);
+    expect(last()).toEqual(['fade', 'wave', 0]);
     tick(100, 390);
     expect(last()).toEqual(['show', 'wave', 2]);
     tick(400, 410);
-    expect(last()).toEqual(['show', 'idle', 0]);
+    expect(last()).toEqual(['fade', 'idle', 0]);
   });
 
   it('waits for the loop boundary before an emotion during talk, then resumes talk', () => {
@@ -139,18 +144,18 @@ describe('Director: one-shots', () => {
     tick(110, 290);
     expect(last()[1]).toBe('talk');
     tick(300, 310);
-    expect(last()).toEqual(['show', 'happy', 0]);
+    expect(last()).toEqual(['fade', 'happy', 0]);
     tick(320, 510);
-    expect(last()).toEqual(['show', 'talk', 0]);
+    expect(last()).toEqual(['fade', 'talk', 0]);
   });
 
   it('a lower-priority base change does not cut a one-shot; the new base follows it', () => {
     const { d, tick, last } = setup();
     d.play('happy', 0);
     d.setBase('talk', 50);
-    expect(last()).toEqual(['show', 'happy', 0]);
+    expect(last()).toEqual(['fade', 'happy', 0]);
     tick(50, 210);
-    expect(last()).toEqual(['show', 'talk', 0]);
+    expect(last()).toEqual(['fade', 'talk', 0]);
   });
 
   it('listening interrupts a one-shot with a crossfade', () => {
@@ -169,14 +174,14 @@ describe('Director: one-shots', () => {
     expect(last()).toEqual(['show', 'error', 1]); // holding last frame (non-loop clip)
     d.setBase('idle', 600);
     tick(610, 760);
-    expect(last()).toEqual(['fade', 'idle', 0]); // non-seamless end → crossfade
+    expect(last()).toEqual(['fade', 'idle', 0]);
   });
 
   it('a lower-priority one-shot cannot cut into error', () => {
     const { d, last } = setup();
     d.error(0);
     d.greet(10);
-    expect(last()).toEqual(['show', 'error', 0]); // from rest: hard cut
+    expect(last()).toEqual(['fade', 'error', 0]);
     expect(d.snapshot(10).pending).toBe('wave');
   });
 
@@ -185,6 +190,29 @@ describe('Director: one-shots', () => {
     d.greet(0);
     d.play('does_not_exist', 0);
     expect(log).toEqual([['show', 'idle', 0]]);
+  });
+});
+
+describe('Director: crossfades', () => {
+  it('never fades to the image already on screen', () => {
+    const { d, log } = setup();
+    d.debugLoop(null, 0); // already resting on idle/0
+    expect(log).toEqual([['show', 'idle', 0]]);
+  });
+
+  it('restarting the same one-shot mid-clip still crossfades back to its frame 0', () => {
+    const { d, tick, last } = setup();
+    d.error(0);
+    tick(0, 150);
+    expect(last()).toEqual(['show', 'error', 1]);
+    d.play('error', 150, { priority: 101, immediate: true });
+    expect(last()).toEqual(['fade', 'error', 0]);
+  });
+
+  it('honours a custom crossfade length', () => {
+    const { d, fadeMs } = setup({ crossfadeMs: 333 });
+    d.greet(0);
+    expect(fadeMs).toEqual([333]);
   });
 });
 
@@ -209,7 +237,7 @@ describe('Director: pause', () => {
     tick(50, 5000);
     expect(log).toEqual([
       ['show', 'idle', 0],
-      ['show', 'talk', 0],
+      ['fade', 'talk', 0],
     ]);
     d.setPaused(false, 5000);
     tick(5000, 5100);

@@ -4,16 +4,16 @@
 Takes the `exports/` folder of a sprite bundle (Agent Sprite Forge layout:
 `sequences/<action>/<action>_NN.png` + `metadata/animation-index.json` +
 `engine/<action>/engine-export.json`), removes green-screen spill from every
-frame, and writes the runtime layout the app loads:
+frame, and writes the raw sprite layout (input of tools/stabilize_sprites.py):
 
-    public/sprites/aura/
+    assets/sprites/aura/   (raw, despilled; then run tools/stabilize_sprites.py -> public/sprites/aura/)
     ├── manifest.json                 <- frames, per-frame durations, loop, anchor
     └── <action>/<action>_NN.png      <- despilled RGBA frames
 
 It also prints a QA table per action (spill left, loop seam, foot slide).
 
 Usage:
-    python tools/import_sprites.py <bundle>/assets/aura/exports [--out public/sprites/aura]
+    python tools/import_sprites.py <bundle>/assets/aura/exports [--out assets/sprites/aura]
     python tools/import_sprites.py ... --only sleepy,annoyed     # add a new batch, keep the rest
 
 Requires: pillow, numpy, scipy  (pip install -r tools/requirements.txt)
@@ -73,7 +73,7 @@ def qa(frames: list[np.ndarray]) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("exports", type=Path, help="path to the bundle's assets/aura/exports folder")
-    ap.add_argument("--out", type=Path, default=Path("public/sprites/aura"))
+    ap.add_argument("--out", type=Path, default=Path("assets/sprites/aura"))
     ap.add_argument("--only", default="", help="comma-separated actions to (re)import")
     args = ap.parse_args()
 

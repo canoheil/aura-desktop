@@ -52,8 +52,10 @@ Aura یه موجود آسمانی با موهای لاوندری، چشم‌ها
 ```
 src/                   فرانت‌اند (Svelte 5 + PixiJS): کاراکتر، Director، هاله، دیباگ
 src-tauri/             بک‌اند Rust (Tauri v2): پنجره، Tray، click-through، تنظیمات
-public/sprites/aura/   فریم‌های انیمیشن + manifest.json
-tools/                 import_sprites.py · despill.py · make_icon.py  (آماده‌سازی asset)
+public/sprites/aura/   فریم‌های تثبیت‌شده که اپ نشون می‌ده + manifest.json (خروجی stabilize_sprites.py)
+assets/sprites/aura/   فریم‌های خام (منبع)
+tools/                 import_sprites.py · despill.py · stabilize_sprites.py · make_icon.py  (آماده‌سازی asset)
+tests/render/          تست رندر توی Chrome (لبه‌ها، crossfade)
 assets/reference/      شیت کاراکتر
 docs/                  داکیومنت‌ها و بررسی‌ها
 ```
@@ -75,4 +77,4 @@ pnpm tauri build                    # ساخت نصاب (src-tauri/target/releas
 ```
 
 فقط فرانت‌اند توی مرورگر (بدون Rust، با پنل دیباگ): `pnpm dev` و بعد `http://localhost:1420`.
-تست‌ها: `pnpm check` · `pnpm test` · `cd src-tauri && cargo test`
+تست‌ها: `pnpm check` · `pnpm test` · `pnpm test:render` (به Chrome یا Edge نیاز داره؛ مسیرش با `CHROME_PATH`) · `cd src-tauri && cargo test`

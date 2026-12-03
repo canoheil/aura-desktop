@@ -1,7 +1,15 @@
-// Sprite manifest (public/sprites/aura/manifest.json), produced by tools/import_sprites.py.
-// Schema: docs/SPRITES.md. The code never hardcodes frame names; everything comes from here.
+// Sprite manifest (public/sprites/aura/manifest.json), produced by tools/stabilize_sprites.py from the raw
+// frames in assets/sprites/aura. Schema: docs/SPRITES.md. The code never hardcodes frame names.
+//
+// v2 = stabilized: every frame (and the rest rig) shares ONE canvas and anchor, so the renderer can draw
+// them all through the same deformable mesh and crossfade between any two of them pixel-exactly.
 
-export const MANIFEST_SCHEMA = 'aura.sprites.v1';
+export const MANIFEST_SCHEMA = 'aura.sprites.v2';
+
+/** Pseudo-action name the Director uses for the rest pose (rest/base.png). Never a real action. */
+export const REST_ACTION = '@rest';
+
+export type ActionMode = 'face' | 'motion';
 
 export interface ActionDef {
   /** Frame paths relative to the manifest's directory. */
@@ -16,12 +24,23 @@ export interface ActionDef {
   canvas: [number, number];
   /** Feet anchor [x, y] in frame px. Frames of different actions are aligned on this point. */
   anchor: [number, number];
+  /** 'face': only the face changes between frames; 'motion': a body part moves too (wave). Informational. */
+  mode: ActionMode;
+}
+
+export interface RestDef {
+  /** Clean rest pose; the renderer animates it in code (breath, sway, blink). */
+  base: string;
+  /** Closed-eyes overlay, same canvas, transparent outside the eyes. null = no blinking. */
+  blink: string | null;
+  canvas: [number, number];
+  anchor: [number, number];
 }
 
 export interface SpriteManifest {
   schema: typeof MANIFEST_SCHEMA;
   character: string;
-  rest: { action: string; frame: number };
+  rest: RestDef;
   actions: Record<string, ActionDef>;
 }
 
@@ -35,6 +54,8 @@ export class ManifestError extends Error {
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isPair = (v: unknown): v is [number, number] =>
   Array.isArray(v) && v.length === 2 && v.every((n) => typeof n === 'number' && Number.isFinite(n));
+const samePair = (a: [number, number], b: [number, number]) => a[0] === b[0] && a[1] === b[1];
+const isPath = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
 
 /** Validates untrusted JSON and returns a normalized manifest. Throws ManifestError with a precise reason. */
 export function parseManifest(json: unknown): SpriteManifest {
@@ -42,10 +63,19 @@ export function parseManifest(json: unknown): SpriteManifest {
   if (json.schema !== MANIFEST_SCHEMA) throw new ManifestError(`unsupported schema "${String(json.schema)}"`);
   if (!isObj(json.actions) || Object.keys(json.actions).length === 0) throw new ManifestError('no actions');
 
+  const rest = json.rest;
+  if (!isObj(rest)) throw new ManifestError('rest must be an object');
+  if (!isPath(rest.base)) throw new ManifestError('rest.base must be a path');
+  if (rest.blink !== undefined && rest.blink !== null && !isPath(rest.blink)) throw new ManifestError('rest.blink must be a path or null');
+  if (!isPair(rest.canvas) || rest.canvas[0] <= 0 || rest.canvas[1] <= 0) throw new ManifestError('rest: bad canvas');
+  if (!isPair(rest.anchor)) throw new ManifestError('rest: bad anchor');
+  const restDef: RestDef = { base: rest.base, blink: isPath(rest.blink) ? rest.blink : null, canvas: rest.canvas, anchor: rest.anchor };
+
   const actions: Record<string, ActionDef> = {};
   for (const [name, raw] of Object.entries(json.actions)) {
     if (!isObj(raw)) throw new ManifestError(`action "${name}" is not an object`);
-    const { frames, durations_ms, loop, canvas, anchor } = raw;
+    if (name === REST_ACTION) throw new ManifestError(`action name "${name}" is reserved`);
+    const { frames, durations_ms, loop, canvas, anchor, mode } = raw;
     if (!Array.isArray(frames) || frames.length === 0 || !frames.every((f) => typeof f === 'string' && f.length > 0))
       throw new ManifestError(`action "${name}": frames must be a non-empty string array`);
     if (
@@ -57,6 +87,10 @@ export function parseManifest(json: unknown): SpriteManifest {
     if (typeof loop !== 'boolean') throw new ManifestError(`action "${name}": loop must be boolean`);
     if (!isPair(canvas) || canvas[0] <= 0 || canvas[1] <= 0) throw new ManifestError(`action "${name}": bad canvas`);
     if (!isPair(anchor)) throw new ManifestError(`action "${name}": bad anchor`);
+    // The renderer draws everything through one shared mesh: a mismatch would shift or stretch the frame.
+    if (!samePair(canvas, restDef.canvas) || !samePair(anchor, restDef.anchor))
+      throw new ManifestError(`action "${name}": canvas/anchor differ from rest (re-run tools/stabilize_sprites.py)`);
+    if (mode !== undefined && mode !== 'face' && mode !== 'motion') throw new ManifestError(`action "${name}": bad mode`);
     actions[name] = {
       frames: frames as string[],
       durations_ms: durations_ms as number[],
@@ -64,21 +98,14 @@ export function parseManifest(json: unknown): SpriteManifest {
       loop,
       canvas,
       anchor,
+      mode: mode === 'motion' ? 'motion' : 'face',
     };
   }
-
-  const rest = json.rest;
-  if (!isObj(rest) || typeof rest.action !== 'string' || typeof rest.frame !== 'number')
-    throw new ManifestError('rest must be { action, frame }');
-  const restAction = actions[rest.action];
-  if (!restAction) throw new ManifestError(`rest action "${rest.action}" does not exist`);
-  if (!Number.isInteger(rest.frame) || rest.frame < 0 || rest.frame >= restAction.frames.length)
-    throw new ManifestError(`rest frame ${rest.frame} out of range`);
 
   return {
     schema: MANIFEST_SCHEMA,
     character: typeof json.character === 'string' ? json.character : 'unknown',
-    rest: { action: rest.action, frame: rest.frame },
+    rest: restDef,
     actions,
   };
 }

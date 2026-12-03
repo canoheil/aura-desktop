@@ -6,14 +6,13 @@
 
   interface Props {
     scale?: number;
-    maxFps?: number;
     /** Manage OS click-through from Rust cursor events (character window only). */
     clickThrough?: boolean;
     onready?: (renderer: SpriteRenderer) => void;
     onerror?: (error: unknown) => void;
   }
 
-  let { scale = 1, maxFps = 30, clickThrough = false, onready, onerror }: Props = $props();
+  let { scale = 1, clickThrough = false, onready, onerror }: Props = $props();
 
   const DRAG_THRESHOLD_PX = 4;
 
@@ -66,7 +65,7 @@
     let disposed = false;
     let unlisten: (() => void) | null = null;
 
-    SpriteRenderer.create(host, { manifestUrl: '/sprites/aura/manifest.json', scale, maxFps })
+    SpriteRenderer.create(host, { manifestUrl: '/sprites/aura/manifest.json', scale })
       .then(async (r) => {
         if (disposed) return r.destroy();
         renderer = r;

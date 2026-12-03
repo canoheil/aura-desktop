@@ -86,9 +86,11 @@ aura-desktop/
 │   ├── lib/
 │   │   ├── character/
 │   │   │   ├── manifest.ts         # تایپ و لودر manifest.json
-│   │   │   ├── SpriteRenderer.ts   # PixiJS: نمایش فریم‌ها، crossfade، hit test
+│   │   │   ├── SpriteRenderer.ts   # PixiJS: نمایش فریم‌ها روی mesh، crossfade دقیق، hit test
+│   │   │   ├── textures.ts         # لود فریم: texture با آلفای premultiplied + ماسک آلفا
 │   │   │   ├── Director.ts         # ماشین حالت انیمیشن (پایین)
 │   │   │   ├── ambient.ts          # تنفس و شناور بودن با کد
+│   │   │   ├── rig.ts              # تاب مو، باز شدن سینه، پلک زدن (mesh مشترک)
 │   │   │   ├── halo.ts             # هاله (Pixi Graphics + Glow filter)
 │   │   │   └── emotionMap.ts       # نگاشت تگ احساس به انیمیشن
 │   │   ├── chat/
@@ -101,11 +103,16 @@ aura-desktop/
 │   │   └── stores/
 │   └── app.css
 ├── public/
-│   └── sprites/aura/           # فریم‌ها + manifest.json (خروجی tools/import_sprites.py)
+│   └── sprites/aura/           # فریم‌های تثبیت‌شده + rest/ + manifest.json v2 (خروجی tools/stabilize_sprites.py)
 ├── tools/                      # اسکریپت‌های پایتون برای آماده‌سازی asset
-│   ├── import_sprites.py
-│   └── despill.py
-├── assets/reference/           # شیت کاراکتر و مرجع‌ها
+│   ├── import_sprites.py       # bundle → assets/sprites/aura (با despill)
+│   ├── despill.py
+│   ├── stabilize_sprites.py    # assets/sprites/aura → public/sprites/aura
+│   └── make_icon.py
+├── assets/
+│   ├── sprites/aura/           # فریم‌های خام (منبع stabilize_sprites.py)
+│   └── reference/              # شیت کاراکتر و مرجع‌ها
+├── tests/render/               # pnpm test:render: لبه‌ها و crossfade توی Chrome واقعی
 └── docs/
 ```
 
@@ -158,19 +165,20 @@ window.set_ignore_cursor_events(bool)
 export interface SpriteRenderer {
   load(manifestUrl: string): Promise<void>;       // پیش‌لود همه فریم‌ها + ماسک‌ها
   show(action: ActionName, frame: number): void;  // فقط نمایش، بدون منطق زمان‌بندی
-  crossfadeTo(action: ActionName, frame: number, ms?: number): void;
-  setAmbient(offsetY: number, breathScale: number): void; // از ambient.ts
+  crossfade(action: ActionName, frame: number, ms: number): void;
   setHalo(state: HaloState): void;
   isOpaqueAt(screenX: number, screenY: number): boolean;
   hitRegion(screenX: number, screenY: number): 'head' | 'body' | null; // سر = ۱۸٪ بالای بدن
   setScale(s: number): void;                      // ضربدر devicePixelRatio
-  setFrameRate(fps: number): void;                // بیکاری = 30، انیمیشن = 60
+  setPaused(paused: boolean): void;               // پنجره مخفی = بدون رندر
   destroy(): void;
 }
 ```
 
-- **PixiJS v8:** یه `Sprite` که texture اون عوض می‌شه، به‌اضافه یه `Sprite` دوم فقط برای crossfade. هاله پشت کاراکتر کشیده می‌شه.
-- **فیلتر texture:** `linear`. Pixi موقع آپلود texture آلفا رو premultiply می‌کنه، پس لبه‌ها حاشیه تیره پیدا نمی‌کنن.
+- **PixiJS v8:** سه `Mesh` (فریم قبلی برای crossfade، فریم فعلی، چشم‌های بسته) که **یه** `MeshGeometry` مشترک دارن؛ `rig.ts` هر تیک رأس‌های این شبکه رو جابه‌جا می‌کنه (تاب مو، سینه). هاله پشت کاراکتر کشیده می‌شه.
+- **FPS:** بدون سقف (نرخ تازه‌سازی صفحه). `ticker.maxFPS` توی Pixi فریم‌ها رو نامنظم نگه می‌داره.
+- **crossfade:** فقط موقع fade، روی بدن یه `AlphaFilter` (لایه جدا) فعال می‌شه؛ فریم قبلی با 1−t و فریم جدید با t و `blendMode: 'add'` = لرپ دقیق premultiplied.
+- **texture و آلفا (`textures.ts`):** WebGL فلگ `UNPACK_PREMULTIPLY_ALPHA` رو برای ImageBitmap نادیده می‌گیره؛ پس تصویر موقع decode با `premultiplyAlpha: 'premultiply'` ساخته می‌شه و texture با `alphaMode: 'premultiplied-alpha'` علامت می‌خوره (علت خط سفید دور Aura همین بود). فیلتر `linear` با mipmap.
 - **HiDPI:** بوم با `devicePixelRatio` ساخته می‌شه. روی مقیاس ۱۵۰٪ ویندوز، اسپرایت ۱.۵ برابر بزرگ می‌شه (بخش رزولوشن در [SPRITES.md](SPRITES.md#️-محدودیتهای-شناختهشده)).
 
 ### 🎬 Animation Director
@@ -195,11 +203,12 @@ export interface SpriteRenderer {
 
 | قانون | توضیح |
 |---|---|
-| جابه‌جایی عادی | در انتهای دور انیمیشن فعلی (فریم ۰ همه انیمیشن‌ها یکیه، پس پرشی نیست) |
-| جابه‌جایی فوری | `user_typing`، `error`: crossfade صد و بیست میلی‌ثانیه‌ای |
+| جابه‌جایی عادی | در انتهای دور انیمیشن فعلی |
+| جابه‌جایی فوری | `user_typing`، `error`: همون لحظه |
+| crossfade | **هر** عوض شدن انیمیشن و هر برگشت به rest: دویست میلی‌ثانیه، smoothstep (فقط اگه همون تصویر از قبل روی صفحه نباشه) |
 | اولویت | error > listening > thinking > talk > emotion > greet > idle accent > rest |
 | زمان‌بندی | `durations_ms` هر فریم از manifest، با ساعت `requestAnimationFrame` |
-| تنفس | `ambient.ts` همیشه فعاله، حتی موقع پخش انیمیشن (با دامنه کمتر) |
+| تنفس و rig | `ambient.ts` و `rig.ts` همیشه فعالن، با دامنه کامل (فریم‌های تثبیت‌شده حرکت بدن ندارن که باهاش تداخل کنه). پلک فقط روی rest |
 | انیمیشن ناموجود | برگشت به fallback از `emotionMap.ts` (مثلاً `annoyed` → `sad`، و اگه اونم نبود → rest) |
 
 ---

@@ -1,5 +1,6 @@
-// Code-driven "alive" motion layered on top of the sprites (docs/SPRITES.md: Rest & Accent).
+// Code-driven "alive" motion layered on top of the sprites (docs/SPRITES.md: Rest rig).
 // Breathing scales the body vertically around the feet; floating moves the whole character + halo.
+// Local deformation (hair sway, chest swell, blink) lives in rig.ts.
 
 export interface AmbientOptions {
   breathPeriodMs: number;

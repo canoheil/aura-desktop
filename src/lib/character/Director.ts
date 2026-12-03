@@ -1,15 +1,18 @@
 // Animation Director: decides which sprite action/frame is visible. Pure logic, no rendering, no timers:
 // the renderer calls update(now) every tick and receives show/crossfade commands. See docs/ARCHITECTURE.md
-// ("Animation Director") and docs/SPRITES.md ("Rest & Accent", transition rules).
+// ("Animation Director") and docs/SPRITES.md (rest rig, transition rules).
 //
 // Layers:
-//   base     persistent state: idle (= REST: static rest frame + occasional idle "accent"), listening, thinking, talk
+//   base     persistent state: idle (= REST: the code-animated rest pose + occasional idle "accent"), listening,
+//            thinking, talk
 //   one-shot plays one cycle on top of the base, then returns to it: wave, happy, sad, error (holds last frame)
 //
-// Transition rules (frame 0 of every action ≈ the rest pose, so cutting at frame 0 is invisible):
-//   - from REST, anything starts instantly (hard cut)
-//   - immediate requests crossfade now; everything else waits for the current loop cycle to end
+// Transition rules:
+//   - from REST (or an accent), anything starts at once
+//   - immediate requests start now; everything else waits for the current loop cycle to end
 //   - one-shots are only interrupted by requests with priority >= INTERRUPT_PRIORITY (listening, error)
+//   - EVERY change of clip (and every return to rest) is a crossfade (`crossfadeMs`); frame steps inside a
+//     clip are plain `show`s. Hard cuts between clips read as a "slideshow" even when the poses match.
 
 import { frameAt, type ActionDef } from './manifest';
 
@@ -30,9 +33,9 @@ export const PRIORITY = {
 export const INTERRUPT_PRIORITY = PRIORITY.listening;
 
 export interface DirectorOutput {
-  /** Display this frame (hard cut if the action changed). */
+  /** Display this frame. Only used for the next frame of the clip already visible (and the very first frame). */
   show(action: string, frame: number): void;
-  /** Fade from whatever is visible now to this frame over `ms`. */
+  /** Fade from whatever is visible now to this frame over `ms`. Used for every change of clip. */
   crossfade(action: string, frame: number, ms: number): void;
 }
 
@@ -99,7 +102,7 @@ export class Director {
     this.opts = {
       accentMinMs: 6000,
       accentMaxMs: 14000,
-      crossfadeMs: 120,
+      crossfadeMs: 200,
       holdMs: 3000,
       random: Math.random,
       isReady: () => true,
@@ -113,7 +116,9 @@ export class Director {
 
   /** Call once after construction. Shows the rest frame and schedules the first accent. */
   start(now: number): void {
-    this.toRest(now, false);
+    this.playing = null;
+    this.emit(this.opts.rest.action, this.opts.rest.frame);
+    this.scheduleAccent(now);
   }
 
   setBase(state: BaseState, now: number): void {
@@ -132,7 +137,7 @@ export class Director {
     if (cur?.kind === 'oneshot' && priority < INTERRUPT_PRIORITY) return; // returns to the new base when done
     if (cur?.kind === 'base' && cur.action === action) return;
     if (this.pending?.type === 'rest') this.pending = null;
-    this.begin({ action, kind: 'base', priority, loop: true, holdMs: 0 }, now, cur !== null);
+    this.begin({ action, kind: 'base', priority, loop: true, holdMs: 0 }, now);
   }
 
   /** One cycle of `action` on top of the base. Ignored if the action is unknown or not ready. */
@@ -144,13 +149,13 @@ export class Director {
     const cur = this.playing;
     const req: Omit<Playing, 'startedAt'> = { action, kind: 'oneshot', priority, loop: false, holdMs };
 
-    if (cur === null || cur.kind === 'accent') return this.begin(req, now, cur !== null);
+    if (cur === null || cur.kind === 'accent') return this.begin(req, now);
     if (cur.kind === 'oneshot') {
-      if (priority >= INTERRUPT_PRIORITY && priority > cur.priority) return this.begin(req, now, true);
+      if (priority >= INTERRUPT_PRIORITY && priority > cur.priority) return this.begin(req, now);
       return this.queue({ type: 'oneshot', action, priority, holdMs });
     }
     // cur.kind === 'base'
-    if (opts.immediate || priority >= INTERRUPT_PRIORITY) return this.begin(req, now, true);
+    if (opts.immediate || priority >= INTERRUPT_PRIORITY) return this.begin(req, now);
     this.queue({ type: 'oneshot', action, priority, holdMs });
   }
 
@@ -170,11 +175,11 @@ export class Director {
     if (action === null) {
       this.debugAction = null;
       this.base = 'idle';
-      return this.toRest(now, this.playing !== null);
+      return this.toRest(now);
     }
     if (!this.ready(action)) return;
     this.debugAction = action;
-    this.begin({ action, kind: 'base', priority: PRIORITY.error, loop: true, holdMs: 0 }, now, this.playing !== null);
+    this.begin({ action, kind: 'base', priority: PRIORITY.error, loop: true, holdMs: 0 }, now);
   }
 
   /** Freeze timing (window hidden). On resume, the current clip restarts cleanly. */
@@ -193,9 +198,9 @@ export class Director {
     const cur = this.playing;
 
     if (cur === null) {
-      if (this.pending) return this.applyPending(now, false);
+      if (this.pending) return this.applyPending(now);
       if (this.base === 'idle' && !this.debugAction && this.nextAccentAt !== null && now >= this.nextAccentAt && this.ready(this.opts.accentAction)) {
-        this.begin({ action: this.opts.accentAction, kind: 'accent', priority: PRIORITY.accent, loop: false, holdMs: 0 }, now, false);
+        this.begin({ action: this.opts.accentAction, kind: 'accent', priority: PRIORITY.accent, loop: false, holdMs: 0 }, now);
       }
       return;
     }
@@ -207,7 +212,7 @@ export class Director {
       const pos = frameAt(def, elapsed, true);
       if (pos.cycle > this.lastCycle) {
         this.lastCycle = pos.cycle;
-        if (this.pending) return this.applyPending(now, false); // at the cycle boundary → frame 0, hard cut
+        if (this.pending) return this.applyPending(now); // at the cycle boundary
       }
       return this.emit(cur.action, pos.frame);
     }
@@ -215,7 +220,7 @@ export class Director {
     // one cycle (accent / one-shot), then optional hold on the last frame
     const pos = frameAt(def, elapsed, false);
     if (!pos.done || elapsed < def.total_ms + cur.holdMs) return this.emit(cur.action, pos.frame);
-    this.finishOneCycle(now, def.loop);
+    this.finishOneCycle(now);
   }
 
   snapshot(now: number): DirectorSnapshot {
@@ -241,50 +246,45 @@ export class Director {
     if (!this.pending || p.priority >= this.pending.priority) this.pending = p;
   }
 
-  private begin(p: Omit<Playing, 'startedAt'>, now: number, fade: boolean): void {
+  private begin(p: Omit<Playing, 'startedAt'>, now: number): void {
     this.playing = { ...p, startedAt: now };
     this.lastCycle = 0;
     this.nextAccentAt = null;
-    if (fade) {
-      this.shown = { action: p.action, frame: 0 };
-      this.out.crossfade(p.action, 0, this.opts.crossfadeMs);
-    } else {
-      this.emit(p.action, 0);
-    }
+    this.fadeTo(p.action, 0);
   }
 
-  private applyPending(now: number, fade: boolean): void {
+  private applyPending(now: number): void {
     const p = this.pending!;
     this.pending = null;
-    if (p.type === 'rest') return this.toRest(now, fade);
-    this.begin({ action: p.action, kind: 'oneshot', priority: p.priority, loop: false, holdMs: p.holdMs }, now, fade);
+    if (p.type === 'rest') return this.toRest(now);
+    this.begin({ action: p.action, kind: 'oneshot', priority: p.priority, loop: false, holdMs: p.holdMs }, now);
   }
 
-  /** A one-shot or accent finished. `seamless` = its last frame flows into frame 0. */
-  private finishOneCycle(now: number, seamless: boolean): void {
-    const fade = !seamless;
-    if (this.pending && this.pending.type === 'oneshot') return this.applyPending(now, fade);
+  /** A one-shot or accent finished: next queued one-shot, else the debug loop, else the base state. */
+  private finishOneCycle(now: number): void {
+    if (this.pending && this.pending.type === 'oneshot') return this.applyPending(now);
     this.pending = null;
     if (this.debugAction) {
-      return this.begin({ action: this.debugAction, kind: 'base', priority: PRIORITY.error, loop: true, holdMs: 0 }, now, fade);
+      return this.begin({ action: this.debugAction, kind: 'base', priority: PRIORITY.error, loop: true, holdMs: 0 }, now);
     }
-    if (this.base === 'idle') return this.toRest(now, fade);
+    if (this.base === 'idle') return this.toRest(now);
     const action = this.opts.baseActions[this.base];
-    if (!this.ready(action)) return this.toRest(now, fade);
-    this.begin({ action, kind: 'base', priority: PRIORITY[this.base], loop: true, holdMs: 0 }, now, fade);
+    if (!this.ready(action)) return this.toRest(now);
+    this.begin({ action, kind: 'base', priority: PRIORITY[this.base], loop: true, holdMs: 0 }, now);
   }
 
-  private toRest(now: number, fade: boolean): void {
+  private toRest(now: number): void {
     this.playing = null;
     this.lastCycle = 0;
-    const { action, frame } = this.opts.rest;
-    if (fade) {
-      this.shown = { action, frame };
-      this.out.crossfade(action, frame, this.opts.crossfadeMs);
-    } else {
-      this.emit(action, frame);
-    }
+    this.fadeTo(this.opts.rest.action, this.opts.rest.frame);
     this.scheduleAccent(now);
+  }
+
+  /** Change of clip: crossfade, unless that exact image is already on screen. */
+  private fadeTo(action: string, frame: number): void {
+    if (this.shown && this.shown.action === action && this.shown.frame === frame) return;
+    this.shown = { action, frame };
+    this.out.crossfade(action, frame, this.opts.crossfadeMs);
   }
 
   private scheduleAccent(now: number): void {
