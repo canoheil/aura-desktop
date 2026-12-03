@@ -49,6 +49,12 @@ struct Blocks {
     levels: Vec<(String, String)>,
 }
 
+/// A Windows checkout may have CRLF line endings (git core.autocrlf); the fence/row parsing and the prompt
+/// text must not depend on that.
+fn normalize_newlines(md: &str) -> String {
+    md.replace("\r\n", "\n")
+}
+
 /// Body of a ```` ```text prompt:<name> ```` fence.
 fn fence(md: &str, name: &str) -> Option<String> {
     let open = format!("```text prompt:{name}\n");
@@ -70,15 +76,17 @@ fn level_row(md: &str, level: &str) -> Option<String> {
 fn blocks() -> &'static Blocks {
     static BLOCKS: OnceLock<Blocks> = OnceLock::new();
     BLOCKS.get_or_init(|| {
+        let md = normalize_newlines(CHARACTER_MD);
+        let md = md.as_str();
         let get = |name: &str| {
-            fence(CHARACTER_MD, name).unwrap_or_else(|| {
+            fence(md, name).unwrap_or_else(|| {
                 eprintln!("[aura] persona: prompt block `{name}` missing from CHARACTER.md");
                 String::new()
             })
         };
         let levels = [Level::Reserved, Level::Cordial, Level::Friendly, Level::Close, Level::Trusted]
             .iter()
-            .map(|l| (l.name().to_string(), level_row(CHARACTER_MD, l.name()).unwrap_or_default()))
+            .map(|l| (l.name().to_string(), level_row(md, l.name()).unwrap_or_default()))
             .collect();
         Blocks {
             core: get("core"),
@@ -194,5 +202,16 @@ mod tests {
     fn turn_line_has_both_calendars() {
         let now = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap().and_hms_opt(3, 7, 0).unwrap();
         assert_eq!(turn_line(now), "(Wednesday 2026-11-25 03:07 · 4 Azar 1405 · mood: neutral)");
+    }
+
+    #[test]
+    fn parsing_does_not_depend_on_line_endings() {
+        let lf = "intro\n```text prompt:core\nline one\nline two\n```\n| Reserved | `be polite` |\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(fence(&crlf, "core"), None); // what broke the Windows build
+        let md = normalize_newlines(&crlf);
+        assert_eq!(md, lf);
+        assert_eq!(fence(&md, "core").as_deref(), Some("line one\nline two"));
+        assert_eq!(level_row(&md, "Reserved").as_deref(), Some("be polite"));
     }
 }
