@@ -17,6 +17,9 @@
   let fps = $state(0);
   let halo = $state<HaloState>('calm'); // Halo's initial state
   let loop = $state('');
+  // Folds to its title so it doesn't cover the chat UI (remembered across reloads).
+  let collapsed = $state(localStorage.getItem('aura.debug.collapsed') === '1');
+  $effect(() => localStorage.setItem('aura.debug.collapsed', collapsed ? '1' : '0'));
   let loaded = $state<string[]>([]); // renderer.isLoaded() is not reactive; refreshed by the timer
 
   const timer = setInterval(() => {
@@ -29,8 +32,9 @@
   const now = () => performance.now();
 </script>
 
-<aside class="panel" dir="ltr">
-  <h2>Aura · debug</h2>
+<aside class="panel" class:collapsed dir="ltr" data-interactive>
+  <h2><button type="button" class="fold" aria-expanded={!collapsed} onclick={() => (collapsed = !collapsed)}>{collapsed ? '▸' : '▾'} Aura · debug</button></h2>
+  {#if !collapsed}
 
   <section>
     <h3>Base state</h3>
@@ -76,6 +80,7 @@ base: {snap.base}{snap.debugAction ? ` (loop ${snap.debugAction})` : ''}
 pending: {snap.pending ?? '—'}
 next accent: {snap.nextAccentInMs === null ? '—' : `${(snap.nextAccentInMs / 1000).toFixed(1)}s`}</pre>
   {/if}
+  {/if}
 </aside>
 
 <style>
@@ -95,6 +100,23 @@ next accent: {snap.nextAccentInMs === null ? '—' : `${(snap.nextAccentInMs / 1
   h2 {
     margin: 0 0 8px;
     font-size: 14px;
+  }
+  .collapsed {
+    width: auto;
+    padding: 6px 10px;
+  }
+  .collapsed h2 {
+    margin: 0;
+  }
+  h2 .fold {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
   }
   h3 {
     margin: 10px 0 4px;

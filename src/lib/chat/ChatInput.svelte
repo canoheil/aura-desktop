@@ -52,7 +52,7 @@
   <textarea
     bind:this={box}
     bind:value={chat.draft}
-    dir="auto"
+    dir={chat.draft ? 'auto' : chat.lang === 'fa' ? 'rtl' : 'ltr'}
     rows="1"
     maxlength={MAX_INPUT}
     placeholder={chat.t.placeholder}
@@ -89,6 +89,7 @@
     direction: ltr; /* fixed button order; the text itself is dir=auto */
   }
   textarea {
+    box-sizing: border-box; /* autosize sets height = scrollHeight, which includes the padding */
     flex: 1;
     min-width: 0;
     min-height: 30px;
