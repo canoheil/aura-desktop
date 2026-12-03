@@ -17,6 +17,7 @@
     "test:render": "node tests/render/run.mjs"
   },
   "dependencies": {
+    "@fontsource-variable/vazirmatn": "5.3.0",
     "@tauri-apps/api": "2.13.0",
     "pixi.js": "8.23.0"
   },

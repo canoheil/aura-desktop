@@ -8,6 +8,7 @@ use tauri::{
 };
 
 pub const ID_TOGGLE: &str = "toggle";
+pub const ID_CHAT: &str = "chat";
 pub const ID_ON_TOP: &str = "on_top";
 pub const ID_RESET: &str = "reset_position";
 pub const ID_QUIT: &str = "quit";
@@ -38,6 +39,7 @@ pub fn parse_size_id(id: &str) -> Option<usize> {
 
 pub fn create(app: &AppHandle, settings: &Settings) -> tauri::Result<Tray> {
     let toggle = MenuItem::with_id(app, ID_TOGGLE, "Hide Aura", true, None::<&str>)?;
+    let chat = MenuItem::with_id(app, ID_CHAT, format!("Chat ({})", crate::CHAT_SHORTCUT), true, None::<&str>)?;
     let sizes = SCALES
         .iter()
         .enumerate()
@@ -57,6 +59,7 @@ pub fn create(app: &AppHandle, settings: &Settings) -> tauri::Result<Tray> {
 
     let menu = MenuBuilder::new(app)
         .item(&toggle)
+        .item(&chat)
         .separator()
         .item(&size_menu)
         .item(&on_top)

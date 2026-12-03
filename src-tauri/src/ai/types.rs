@@ -1,0 +1,191 @@
+//! Provider-neutral chat types shared by the AI layer, the chat service and the IPC boundary.
+//! The serialized shapes of `ChatEvent`, `ModelInfo`, `ModelCaps` and `AiStatus` are mirrored in
+//! src/lib/ipc/chat.ts — keep them in sync.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+}
+
+impl Message {
+    pub fn new(role: Role, content: impl Into<String>) -> Self {
+        Self { role, content: content.into() }
+    }
+}
+
+/// Generation parameters for one request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenOptions {
+    pub num_ctx: u32,
+    pub temperature: f32,
+    /// Hard token cap for the reply (the soft stop at a sentence end usually ends it earlier).
+    pub num_predict: u32,
+    pub keep_alive: String,
+    pub think: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatRequest {
+    pub model: String,
+    pub messages: Vec<Message>,
+    pub options: GenOptions,
+}
+
+/// One decoded piece of a streamed reply, handed to the caller as it arrives.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Piece {
+    /// The model is reasoning (`message.thinking`). Never shown, only used for the "thinking" animation.
+    Thinking,
+    Content(String),
+}
+
+/// Returned by the piece callback: keep reading, or close the connection now (soft stop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub prompt: u32,
+    pub completion: u32,
+}
+
+/// Why a reply ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// The model finished on its own.
+    Stop,
+    /// Hit `num_predict` (Ollama `done_reason: "length"`): the UI appends "…".
+    Length,
+    /// We closed the stream at a sentence end because the reply got long enough.
+    SoftStop,
+    /// The stream ended without a final `done` object (Ollama crashed / connection dropped).
+    Incomplete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamEnd {
+    pub reason: EndReason,
+    pub usage: Option<Usage>,
+}
+
+/// Error categories the UI reacts to differently (docs/AI_PROVIDERS.md, error table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// Ollama isn't running / wrong address.
+    Unreachable,
+    /// The model isn't installed (404), or no model is installed at all.
+    ModelMissing,
+    /// The prompt didn't fit `num_ctx` (only surfaces if the automatic retry also failed).
+    TooLong,
+    /// No data for `timeout_secs`.
+    Timeout,
+    /// Any other server-side failure (500, out of memory, bad response...).
+    Provider,
+    Cancelled,
+}
+
+/// Also the error payload of the `ai_*` commands (`{ kind, message }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AiError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl AiError {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+}
+
+impl fmt::Display for AiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.kind, self.message)
+    }
+}
+
+impl std::error::Error for AiError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInfo {
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub name: String,
+    /// Bytes on disk.
+    pub size: u64,
+    pub family: Option<String>,
+    pub parameter_size: Option<String>,
+    pub quantization: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCaps {
+    /// e.g. `["completion", "tools", "vision", "thinking"]`.
+    pub capabilities: Vec<String>,
+    /// Trained context window, if the server reports it.
+    pub context_length: Option<u32>,
+}
+
+/// Streamed to the frontend over a `tauri::ipc::Channel` for one `chat_send`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum ChatEvent {
+    Start { message_id: String, model: String },
+    /// The model is producing reasoning tokens (not shown).
+    Thinking,
+    Delta { text: String },
+    /// History had to be shortened to fit the context window (shown as a quiet note).
+    HistoryTrimmed { dropped: u32 },
+    Done { reason: EndReason, usage: Option<Usage> },
+    Error { kind: ErrorKind, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chat_events_serialize_as_tagged_camel_case() {
+        let ev = ChatEvent::Start { message_id: "m1".into(), model: "gemma4:e2b".into() };
+        assert_eq!(serde_json::to_value(ev).unwrap(), json!({"type":"start","messageId":"m1","model":"gemma4:e2b"}));
+        assert_eq!(serde_json::to_value(ChatEvent::Thinking).unwrap(), json!({"type":"thinking"}));
+        let ev = ChatEvent::Done { reason: EndReason::SoftStop, usage: Some(Usage { prompt: 10, completion: 5 }) };
+        assert_eq!(
+            serde_json::to_value(ev).unwrap(),
+            json!({"type":"done","reason":"soft_stop","usage":{"prompt":10,"completion":5}})
+        );
+        let ev = ChatEvent::Error { kind: ErrorKind::ModelMissing, message: "x".into() };
+        assert_eq!(serde_json::to_value(ev).unwrap(), json!({"type":"error","kind":"model_missing","message":"x"}));
+        let ev = ChatEvent::HistoryTrimmed { dropped: 4 };
+        assert_eq!(serde_json::to_value(ev).unwrap(), json!({"type":"history_trimmed","dropped":4}));
+    }
+
+    #[test]
+    fn roles_are_lowercase() {
+        let m = Message::new(Role::Assistant, "hi");
+        assert_eq!(serde_json::to_value(m).unwrap(), json!({"role":"assistant","content":"hi"}));
+    }
+}

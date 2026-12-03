@@ -2,29 +2,36 @@
 //!
 //! Phase 1: transparent always-on-top character window, pixel-accurate click-through, drag-to-move,
 //! tray menu (show/hide, size, always-on-top, reset position, quit) and persisted settings.
+//! Phase 2: Ollama chat (streaming over an IPC channel), in-memory history, Ctrl+Alt+A to open the chat box.
 
+mod ai;
+mod chat;
 mod commands;
 mod cursor;
 mod events;
 mod geometry;
+mod persona;
 mod settings;
 mod tray;
 mod window;
 
-use settings::{SavedPosition, Settings, SCALES};
+use settings::{AiSettings, SavedPosition, Settings, SCALES};
 use std::{
     fmt::Display,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     thread,
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindow, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 pub const MAIN_WINDOW: &str = "main";
+/// Global shortcut that opens the chat box (also: click Aura, or the tray menu).
+pub const CHAT_SHORTCUT: &str = "Ctrl+Alt+A";
 /// Show the window even if the frontend never reports ready (e.g. WebGL failure), so the error is visible.
 const REVEAL_FALLBACK: Duration = Duration::from_secs(6);
 const SAVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -38,6 +45,7 @@ pub struct AppState {
     revealed: AtomicBool,
     debug: bool,
     tray: Mutex<Option<tray::Tray>>,
+    chat: Arc<chat::ChatService>,
 }
 
 impl AppState {
@@ -46,6 +54,10 @@ impl AppState {
         let out = f(&mut s);
         self.dirty.store(true, Ordering::Release);
         Some(out)
+    }
+
+    fn ai_settings(&self) -> AiSettings {
+        self.settings.lock().map(|s| s.ai.clone()).unwrap_or_default()
     }
 
     fn with_tray(&self, f: impl FnOnce(&tray::Tray)) {
@@ -94,6 +106,15 @@ fn set_visible(app: &AppHandle, visible: bool) {
     log_err("visibility event", app.emit_to(MAIN_WINDOW, events::EVENT_VISIBILITY, visible));
 }
 
+/// Shows Aura (if hidden), focuses her window and tells the frontend to open the chat box.
+pub(crate) fn open_chat(app: &AppHandle) {
+    set_visible(app, true);
+    if let Some(win) = main_window(app) {
+        log_err("focus", win.set_focus());
+    }
+    log_err("open-chat event", app.emit_to(MAIN_WINDOW, events::EVENT_OPEN_CHAT, ()));
+}
+
 pub(crate) fn toggle_visibility(app: &AppHandle) {
     let visible = main_window(app).and_then(|w| w.is_visible().ok()).unwrap_or(false);
     set_visible(app, !visible);
@@ -113,6 +134,7 @@ pub(crate) fn on_menu_event(app: &AppHandle, id: &str) {
     let state = app.state::<AppState>();
     match id {
         tray::ID_TOGGLE => toggle_visibility(app),
+        tray::ID_CHAT => open_chat(app),
         tray::ID_ON_TOP => {
             let Some(on) = state.update_settings(|s| {
                 s.always_on_top = !s.always_on_top;
@@ -165,9 +187,21 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         revealed: AtomicBool::new(false),
         debug,
         tray: Mutex::new(Some(tray)),
+        chat: Arc::new(chat::ChatService::new()),
     });
 
     cursor::spawn(app.handle().clone());
+
+    // Registered here (not in the plugin builder) so a shortcut taken by another app is only logged
+    // instead of failing the whole startup.
+    log_err(
+        &format!("register {CHAT_SHORTCUT}"),
+        app.global_shortcut().on_shortcut(CHAT_SHORTCUT, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                open_chat(app);
+            }
+        }),
+    );
 
     let handle = app.handle().clone();
     log_err(
@@ -192,10 +226,18 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::get_app_state,
             commands::frontend_ready,
-            commands::set_click_through
+            commands::set_click_through,
+            commands::chat_send,
+            commands::chat_cancel,
+            commands::history_list,
+            commands::history_clear,
+            commands::ai_status,
+            commands::ai_models,
+            commands::ai_model_caps
         ])
         .setup(setup)
         .on_window_event(|win, event| {

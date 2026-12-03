@@ -1,0 +1,804 @@
+//! Chat service: one conversation, in memory (SQLite comes in phase 4).
+//!
+//! A turn: store the user message → resolve the model (auto-pick on first use) → read its caps (context
+//! length) → build system prompt + as much history as fits the budget + the new message with its turn line
+//! → stream the reply through the soft-stop limiter → store it. A prompt that still doesn't fit
+//! (Ollama refuses because we send `truncate: false`) drops the oldest 40% of the window and retries once.
+//!
+//! Independent of Tauri: events go to an `emit` callback, the provider is a trait object — so the whole
+//! flow is unit-tested with a fake provider below.
+
+use crate::ai::{
+    ollama::normalize_base_url,
+    stream::{compact_tags, ReplyLimiter, SoftLimit},
+    types::*,
+    ChatProvider,
+};
+use crate::persona::{self, ReplyMode};
+use crate::settings::{AiSettings, ReplyLimits};
+use chrono::NaiveDateTime;
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+};
+use tokio_util::sync::CancellationToken;
+
+/// Longer input is cut (the UI also limits the text box).
+pub const MAX_INPUT_CHARS: usize = 4000;
+/// Entries kept in memory for the history panel.
+const MAX_ENTRIES: usize = 400;
+/// Share of `num_ctx` kept free for estimation error.
+const SAFETY_MARGIN: f32 = 0.10;
+/// Role markers etc. per message in chat templates.
+const PER_MESSAGE_TOKENS: usize = 5;
+/// Old Aura replies longer than this (tokens) are shortened when sent back as history.
+const OLD_REPLY_TOKENS_COMPACT: usize = 120;
+const OLD_REPLY_TOKENS_STANDARD: usize = 300;
+/// Never ask for less context than this (if the model allows it).
+const MIN_CTX: u32 = 2048;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub id: String,
+    pub role: Role,
+    /// Raw text as generated (inline `[[tags]]` included; the UI strips them).
+    pub text: String,
+    /// Unix ms.
+    pub ts: i64,
+    /// The reply was cut off (cancelled, connection lost, or hit the token cap).
+    pub partial: bool,
+}
+
+/// Wall clock for one turn (injected for tests).
+#[derive(Debug, Clone, Copy)]
+pub struct Clock {
+    pub local: NaiveDateTime,
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TurnOutcome {
+    /// The model was picked automatically and should be saved to the settings.
+    pub resolved_model: Option<String>,
+}
+
+#[derive(Default)]
+struct Inner {
+    entries: Vec<HistoryEntry>,
+    /// Entries before this index are no longer sent to the model (still shown in the history panel).
+    window_start: usize,
+    /// Bumped by `clear()`, so a turn that was running during a clear doesn't write into the new history.
+    generation: u64,
+}
+
+#[derive(Default)]
+pub struct ChatService {
+    inner: Mutex<Inner>,
+    /// The running turn (id, token). Starting a new turn cancels it.
+    current: Mutex<Option<(u64, CancellationToken)>>,
+    /// Turns run one at a time, in order.
+    turn_lock: tokio::sync::Mutex<()>,
+    caps: Mutex<HashMap<String, ModelCaps>>,
+    seq: AtomicU64,
+}
+
+// ───────────────────────────── pure helpers ─────────────────────────────
+
+fn is_arabic_script(c: char) -> bool {
+    matches!(c, '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' | '\u{08A0}'..='\u{08FF}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
+}
+
+/// Rough token count: ~3.5 chars/token for Latin text, ~1.7 for Persian (worst case among the tokenizers
+/// measured in tools/prompt_budget). Calibration against `prompt_eval_count` comes in phase 3.
+pub fn estimate_tokens(text: &str) -> usize {
+    let (mut arabic, mut other) = (0usize, 0usize);
+    for c in text.chars() {
+        if is_arabic_script(c) {
+            arabic += 1;
+        } else {
+            other += 1;
+        }
+    }
+    ((arabic as f32 / 1.7) + (other as f32 / 3.5)).ceil() as usize
+}
+
+fn message_tokens(m: &Message) -> usize {
+    estimate_tokens(&m.content) + PER_MESSAGE_TOKENS
+}
+
+/// Preferred models for < 8 GB VRAM first; then anything Gemma; then any chat model (not an embedder).
+pub fn pick_default_model(models: &[ModelInfo]) -> Option<String> {
+    const PREFERRED: [&str; 4] = ["gemma4:e2b", "gemma4:e4b", "gemma4:latest", "gemma4"];
+    for p in PREFERRED {
+        if let Some(m) = models.iter().find(|m| m.name == p) {
+            return Some(m.name.clone());
+        }
+    }
+    let usable = |m: &&ModelInfo| !m.name.to_lowercase().contains("embed");
+    for prefix in ["gemma4", "gemma3n", "gemma3"] {
+        if let Some(m) = models.iter().filter(usable).find(|m| m.name.starts_with(prefix)) {
+            return Some(m.name.clone());
+        }
+    }
+    models.iter().find(usable).map(|m| m.name.clone())
+}
+
+/// The configured context, limited to what the model was trained for.
+pub fn effective_num_ctx(configured: u32, model_max: Option<u32>) -> u32 {
+    match model_max {
+        Some(max) if max > 0 => configured.min(max).max(MIN_CTX.min(max)),
+        _ => configured,
+    }
+}
+
+fn soft_limit(limits: ReplyLimits) -> SoftLimit {
+    SoftLimit {
+        max_sentences: if limits.soft_sentences == 0 { usize::MAX } else { limits.soft_sentences as usize },
+        soft_chars: limits.soft_chars as usize,
+    }
+}
+
+/// Shortens an old reply to its first sentences within `max_tokens`, adding "…".
+pub fn shorten_reply(text: &str, max_tokens: usize) -> String {
+    if estimate_tokens(text) <= max_tokens {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut sentence = String::new();
+    for c in text.chars() {
+        sentence.push(c);
+        if matches!(c, '.' | '!' | '?' | '؟' | '\n') {
+            if estimate_tokens(&out) + estimate_tokens(&sentence) > max_tokens {
+                break;
+            }
+            out.push_str(&sentence);
+            sentence.clear();
+        }
+    }
+    if out.trim().is_empty() {
+        // One huge sentence: hard cut by chars.
+        let budget_chars = max_tokens * 2;
+        out = text.chars().take(budget_chars).collect();
+    }
+    format!("{} …", out.trim_end())
+}
+
+fn to_model_message(e: &HistoryEntry, compact: bool) -> Message {
+    match e.role {
+        Role::Assistant => {
+            let cap = if compact { OLD_REPLY_TOKENS_COMPACT } else { OLD_REPLY_TOKENS_STANDARD };
+            Message::new(Role::Assistant, shorten_reply(&compact_tags(&e.text), cap))
+        }
+        role => Message::new(role, e.text.clone()),
+    }
+}
+
+/// The history part of the prompt: entries from `window_start` that fit `budget` tokens. When they don't,
+/// the window start moves forward in batches of 40% (not one message per turn), so the beginning of the
+/// prompt stays identical for several turns and Ollama's KV cache stays valid. Returns the new window
+/// start and the messages.
+pub fn fit_window(entries: &[HistoryEntry], window_start: usize, budget: usize, compact: bool) -> (usize, Vec<Message>) {
+    let mut start = window_start.min(entries.len());
+    loop {
+        // A window never starts with an Aura reply (its question would be missing).
+        while start < entries.len() && entries[start].role == Role::Assistant {
+            start += 1;
+        }
+        let msgs: Vec<Message> = entries[start..].iter().map(|e| to_model_message(e, compact)).collect();
+        let total: usize = msgs.iter().map(message_tokens).sum();
+        if total <= budget || msgs.is_empty() {
+            return (start, msgs);
+        }
+        let len = entries.len() - start;
+        start += (len * 2).div_ceil(5).max(1);
+    }
+}
+
+fn cancelled() -> AiError {
+    AiError::new(ErrorKind::Cancelled, "cancelled")
+}
+
+async fn or_cancel<T>(cancel: &CancellationToken, fut: impl Future<Output = Result<T, AiError>>) -> Result<T, AiError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(cancelled()),
+        r = fut => r,
+    }
+}
+
+fn error_event(e: &AiError) -> ChatEvent {
+    ChatEvent::Error { kind: e.kind, message: e.message.clone() }
+}
+
+// ───────────────────────────── service ─────────────────────────────
+
+impl ChatService {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn history(&self) -> Vec<HistoryEntry> {
+        self.inner.lock().map(|i| i.entries.clone()).unwrap_or_default()
+    }
+
+    pub fn clear(&self) {
+        self.cancel();
+        if let Ok(mut i) = self.inner.lock() {
+            i.entries.clear();
+            i.window_start = 0;
+            i.generation += 1;
+        }
+    }
+
+    /// Registers a new turn and cancels the running one. Call before spawning `run_turn`.
+    pub fn begin(&self) -> (u64, CancellationToken) {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        if let Ok(mut cur) = self.current.lock() {
+            if let Some((_, old)) = cur.replace((id, token.clone())) {
+                old.cancel();
+            }
+        }
+        (id, token)
+    }
+
+    pub fn cancel(&self) {
+        if let Ok(mut cur) = self.current.lock() {
+            if let Some((_, t)) = cur.take() {
+                t.cancel();
+            }
+        }
+    }
+
+    pub fn finish(&self, turn_id: u64) {
+        if let Ok(mut cur) = self.current.lock() {
+            if cur.as_ref().is_some_and(|(id, _)| *id == turn_id) {
+                *cur = None;
+            }
+        }
+    }
+
+    fn next_id(&self, prefix: &str, ts_ms: i64) -> String {
+        format!("{prefix}{ts_ms:x}-{}", self.seq.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Appends an entry unless the history was cleared since `generation`. Returns false if dropped.
+    fn push(&self, entry: HistoryEntry, generation: u64) -> bool {
+        let Ok(mut i) = self.inner.lock() else { return false };
+        if i.generation != generation {
+            return false;
+        }
+        i.entries.push(entry);
+        if i.entries.len() > MAX_ENTRIES {
+            let excess = i.entries.len() - MAX_ENTRIES;
+            i.entries.drain(..excess);
+            i.window_start = i.window_start.saturating_sub(excess);
+        }
+        true
+    }
+
+    /// History messages for the model (all entries before the newest one, which is the current user
+    /// message), fitted to `budget`. Persists the moved window start; returns how many entries left it.
+    fn history_for_model(&self, budget: usize, compact: bool) -> (Vec<Message>, usize) {
+        let Ok(mut i) = self.inner.lock() else { return (Vec::new(), 0) };
+        let prior = i.entries.len().saturating_sub(1);
+        let (start, msgs) = fit_window(&i.entries[..prior], i.window_start, budget, compact);
+        let dropped = start.saturating_sub(i.window_start);
+        i.window_start = start;
+        (msgs, dropped)
+    }
+
+    /// After a "prompt too long" error: drop the oldest 40% of the window. Returns how many were dropped.
+    fn drop_oldest_batch(&self) -> usize {
+        let Ok(mut i) = self.inner.lock() else { return 0 };
+        let prior = i.entries.len().saturating_sub(1);
+        let len = prior.saturating_sub(i.window_start);
+        if len == 0 {
+            return 0;
+        }
+        let n = (len * 2).div_ceil(5).max(1);
+        i.window_start += n;
+        n
+    }
+
+    async fn caps_for(&self, provider: &dyn ChatProvider, key: &str, model: &str) -> Result<ModelCaps, AiError> {
+        if let Some(c) = self.caps.lock().ok().and_then(|m| m.get(key).cloned()) {
+            return Ok(c);
+        }
+        let caps = provider.model_caps(model).await?;
+        if let Ok(mut m) = self.caps.lock() {
+            m.insert(key.to_string(), caps.clone());
+        }
+        Ok(caps)
+    }
+
+    fn forget_caps(&self, key: &str) {
+        if let Ok(mut m) = self.caps.lock() {
+            m.remove(key);
+        }
+    }
+
+    /// Runs one turn to completion. Every outcome (reply, error, cancel) is reported through `emit`;
+    /// the stream always ends with exactly one `Done` or `Error`.
+    pub async fn run_turn(
+        &self,
+        provider: &dyn ChatProvider,
+        cfg: &AiSettings,
+        text: &str,
+        clock: Clock,
+        cancel: CancellationToken,
+        emit: &(dyn Fn(ChatEvent) + Send + Sync),
+    ) -> TurnOutcome {
+        let _turn = self.turn_lock.lock().await;
+        let mut outcome = TurnOutcome::default();
+        let text: String = text.trim().chars().take(MAX_INPUT_CHARS).collect();
+        let generation = self.inner.lock().map(|i| i.generation).unwrap_or(0);
+        let user = HistoryEntry { id: self.next_id("u", clock.ts_ms), role: Role::User, text: text.clone(), ts: clock.ts_ms, partial: false };
+        self.push(user, generation);
+        if cancel.is_cancelled() {
+            emit(error_event(&cancelled()));
+            return outcome;
+        }
+
+        // ── model ──
+        let model = if cfg.model.trim().is_empty() {
+            match or_cancel(&cancel, provider.list_models()).await {
+                Ok(models) => match pick_default_model(&models) {
+                    Some(m) => {
+                        outcome.resolved_model = Some(m.clone());
+                        m
+                    }
+                    None => {
+                        emit(error_event(&AiError::new(ErrorKind::ModelMissing, "no models installed")));
+                        return outcome;
+                    }
+                },
+                Err(e) => {
+                    emit(error_event(&e));
+                    return outcome;
+                }
+            }
+        } else {
+            cfg.model.trim().to_string()
+        };
+
+        // ── caps → context size ──
+        let caps_key = format!("{}|{model}", normalize_base_url(&cfg.base_url));
+        let context_length = match or_cancel(&cancel, self.caps_for(provider, &caps_key, &model)).await {
+            Ok(c) => c.context_length,
+            Err(e) if matches!(e.kind, ErrorKind::Unreachable | ErrorKind::ModelMissing | ErrorKind::Cancelled) => {
+                emit(error_event(&e));
+                return outcome;
+            }
+            Err(e) => {
+                eprintln!("[aura] chat: no caps for {model} ({e}); using configured num_ctx");
+                None
+            }
+        };
+        let num_ctx = effective_num_ctx(cfg.num_ctx, context_length);
+        let compact = num_ctx < persona::STANDARD_CTX;
+        let limits = match persona::detect_reply_mode(&text) {
+            ReplyMode::Chat => cfg.reply.chat,
+            ReplyMode::Detail => cfg.reply.detail,
+        };
+
+        // ── prompt ──
+        let system = Message::new(Role::System, persona::system_prompt(&cfg.user_name, num_ctx, persona::Level::START));
+        let turn = Message::new(Role::User, format!("{}\n{}", persona::turn_line(clock.local), text));
+        let fixed = message_tokens(&system) + message_tokens(&turn) + limits.num_predict as usize;
+        let usable = (num_ctx as f32 * (1.0 - SAFETY_MARGIN)) as usize;
+        let budget = usable.saturating_sub(fixed);
+        let options = GenOptions {
+            num_ctx,
+            temperature: cfg.temperature,
+            num_predict: limits.num_predict,
+            keep_alive: cfg.keep_alive.clone(),
+            think: cfg.think,
+        };
+
+        let message_id = self.next_id("a", clock.ts_ms);
+        emit(ChatEvent::Start { message_id: message_id.clone(), model: model.clone() });
+
+        let mut retried = false;
+        loop {
+            let (history, dropped) = self.history_for_model(budget, compact);
+            if dropped > 0 {
+                emit(ChatEvent::HistoryTrimmed { dropped: dropped as u32 });
+            }
+            let mut messages = Vec::with_capacity(history.len() + 2);
+            messages.push(system.clone());
+            messages.extend(history);
+            messages.push(turn.clone());
+            let req = ChatRequest { model: model.clone(), messages, options: options.clone() };
+
+            let mut reply = String::new();
+            let mut limiter = ReplyLimiter::new(soft_limit(limits));
+            let mut thinking_sent = false;
+            let result = provider
+                .chat(&req, &cancel, &mut |piece| match piece {
+                    Piece::Thinking => {
+                        if !thinking_sent {
+                            thinking_sent = true;
+                            emit(ChatEvent::Thinking);
+                        }
+                        Flow::Continue
+                    }
+                    Piece::Content(t) => match limiter.feed(&t) {
+                        Some(cut) => {
+                            let kept = &t[..cut];
+                            if !kept.is_empty() {
+                                reply.push_str(kept);
+                                emit(ChatEvent::Delta { text: kept.to_string() });
+                            }
+                            Flow::Stop
+                        }
+                        None => {
+                            reply.push_str(&t);
+                            emit(ChatEvent::Delta { text: t });
+                            Flow::Continue
+                        }
+                    },
+                })
+                .await;
+
+            let save = |text: String, partial: bool| {
+                if !text.trim().is_empty() {
+                    let entry = HistoryEntry { id: message_id.clone(), role: Role::Assistant, text, ts: clock.ts_ms, partial };
+                    self.push(entry, generation);
+                }
+            };
+            match result {
+                Ok(end) => {
+                    save(reply, matches!(end.reason, EndReason::Incomplete | EndReason::Length));
+                    emit(ChatEvent::Done { reason: end.reason, usage: end.usage });
+                }
+                Err(e) if e.kind == ErrorKind::TooLong && !retried && reply.is_empty() => {
+                    retried = true;
+                    let n = self.drop_oldest_batch();
+                    if n > 0 {
+                        emit(ChatEvent::HistoryTrimmed { dropped: n as u32 });
+                        continue;
+                    }
+                    emit(error_event(&e));
+                }
+                Err(e) => {
+                    save(reply, true);
+                    if e.kind == ErrorKind::ModelMissing {
+                        self.forget_caps(&caps_key);
+                    }
+                    emit(error_event(&e));
+                }
+            }
+            return outcome;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use chrono::NaiveDate;
+    use std::sync::Arc;
+
+    // ── pure helpers ──
+
+    fn model(name: &str) -> ModelInfo {
+        ModelInfo { name: name.into(), size: 0, family: None, parameter_size: None, quantization: None }
+    }
+
+    #[test]
+    fn picks_small_gemma_first() {
+        let names = |v: &[&str]| v.iter().map(|n| model(n)).collect::<Vec<_>>();
+        assert_eq!(pick_default_model(&names(&["llama3.2:3b", "gemma4:e4b", "gemma4:e2b"])).as_deref(), Some("gemma4:e2b"));
+        assert_eq!(pick_default_model(&names(&["qwen3:4b", "gemma3:4b"])).as_deref(), Some("gemma3:4b"));
+        assert_eq!(pick_default_model(&names(&["gemma4:12b", "gemma3:4b"])).as_deref(), Some("gemma4:12b"));
+        assert_eq!(pick_default_model(&names(&["nomic-embed-text", "qwen3:4b"])).as_deref(), Some("qwen3:4b"));
+        assert_eq!(pick_default_model(&names(&["nomic-embed-text"])), None);
+        assert_eq!(pick_default_model(&[]), None);
+    }
+
+    #[test]
+    fn num_ctx_respects_the_model() {
+        assert_eq!(effective_num_ctx(8192, Some(131072)), 8192);
+        assert_eq!(effective_num_ctx(8192, Some(4096)), 4096);
+        assert_eq!(effective_num_ctx(8192, None), 8192);
+        assert_eq!(effective_num_ctx(8192, Some(1024)), 1024);
+    }
+
+    #[test]
+    fn persian_costs_more_tokens_than_english() {
+        assert_eq!(estimate_tokens(""), 0);
+        let fa = estimate_tokens("سلام، امروز حالت چطوره؟");
+        let en = estimate_tokens("Hello, how are you today?");
+        assert!(fa > en, "{fa} vs {en}");
+    }
+
+    #[test]
+    fn long_old_replies_are_shortened_at_sentence_ends() {
+        let long = "First sentence here. ".repeat(40);
+        let s = shorten_reply(&long, 30);
+        assert!(s.ends_with(" …"));
+        assert!(estimate_tokens(&s) <= 32);
+        assert!(s.starts_with("First sentence here."));
+        assert_eq!(shorten_reply("short.", 30), "short.");
+        let blob = "x".repeat(1000);
+        assert!(shorten_reply(&blob, 30).chars().count() < 100);
+    }
+
+    fn entry(role: Role, text: &str) -> HistoryEntry {
+        HistoryEntry { id: String::new(), role, text: text.into(), ts: 0, partial: false }
+    }
+
+    #[test]
+    fn window_drops_in_batches_and_never_starts_with_a_reply() {
+        let entries: Vec<_> = (0..10).map(|i| entry(if i % 2 == 0 { Role::User } else { Role::Assistant }, &"word ".repeat(20))).collect();
+        let each = message_tokens(&to_model_message(&entries[0], false));
+        // everything fits
+        let (start, msgs) = fit_window(&entries, 0, 100 * each, false);
+        assert_eq!((start, msgs.len()), (0, 10));
+        // room for ~7: 40% (4) dropped at once, not 3
+        let (start, msgs) = fit_window(&entries, 0, 7 * each, false);
+        assert_eq!(start, 4);
+        assert_eq!(msgs.len(), 6);
+        assert_eq!(msgs[0].role, Role::User);
+        // same budget next turn → same start (stable prefix for the KV cache)
+        assert_eq!(fit_window(&entries, start, 7 * each, false).0, 4);
+        // nothing fits → empty
+        let (start, msgs) = fit_window(&entries, 0, 0, false);
+        assert_eq!((start, msgs.len()), (10, 0));
+    }
+
+    #[test]
+    fn history_keeps_only_the_first_emotion_tag() {
+        let m = to_model_message(&entry(Role::Assistant, "[[emo:smirk]] Hm. [[emo:smile]] Fine. [[aff:+1]]"), false);
+        assert_eq!(m.content, "[[emo:smirk]] Hm. Fine.");
+    }
+
+    // ── full turns against a fake provider ──
+
+    enum Script {
+        Reply(Vec<&'static str>, EndReason),
+        Fail(ErrorKind),
+        /// Wait until cancelled after streaming these pieces.
+        Hang(Vec<&'static str>),
+    }
+
+    struct Fake {
+        models: Vec<ModelInfo>,
+        context_length: Option<u32>,
+        scripts: Mutex<Vec<Script>>,
+        requests: Mutex<Vec<ChatRequest>>,
+    }
+
+    impl Fake {
+        fn new(scripts: Vec<Script>) -> Self {
+            Self {
+                models: vec![model("gemma4:e2b")],
+                context_length: Some(131072),
+                scripts: Mutex::new(scripts),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ChatProvider for Fake {
+        async fn health(&self) -> Result<ProviderInfo, AiError> {
+            Ok(ProviderInfo { version: "test".into() })
+        }
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, AiError> {
+            Ok(self.models.clone())
+        }
+        async fn model_caps(&self, _model: &str) -> Result<ModelCaps, AiError> {
+            Ok(ModelCaps { capabilities: vec!["completion".into()], context_length: self.context_length })
+        }
+        async fn chat(
+            &self,
+            req: &ChatRequest,
+            cancel: &CancellationToken,
+            on_piece: &mut (dyn FnMut(Piece) -> Flow + Send),
+        ) -> Result<StreamEnd, AiError> {
+            self.requests.lock().unwrap().push(req.clone());
+            let script = self.scripts.lock().unwrap().remove(0);
+            match script {
+                Script::Reply(pieces, reason) => {
+                    for p in pieces {
+                        if on_piece(Piece::Content(p.into())) == Flow::Stop {
+                            return Ok(StreamEnd { reason: EndReason::SoftStop, usage: None });
+                        }
+                    }
+                    Ok(StreamEnd { reason, usage: Some(Usage { prompt: 100, completion: 10 }) })
+                }
+                Script::Fail(kind) => Err(AiError::new(kind, "scripted")),
+                Script::Hang(pieces) => {
+                    for p in pieces {
+                        on_piece(Piece::Content(p.into()));
+                    }
+                    cancel.cancelled().await;
+                    Err(AiError::new(ErrorKind::Cancelled, "cancelled"))
+                }
+            }
+        }
+    }
+
+    fn clock() -> Clock {
+        Clock { local: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap().and_hms_opt(14, 5, 0).unwrap(), ts_ms: 1_790_000_000_000 }
+    }
+
+    fn cfg() -> AiSettings {
+        AiSettings { model: "gemma4:e2b".into(), ..AiSettings::default() }
+    }
+
+    async fn turn(svc: &ChatService, fake: &Fake, cfg: &AiSettings, text: &str) -> (Vec<ChatEvent>, TurnOutcome) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let emit = move |e: ChatEvent| sink.lock().unwrap().push(e);
+        let (id, token) = svc.begin();
+        let out = svc.run_turn(fake, cfg, text, clock(), token, &emit).await;
+        svc.finish(id);
+        let ev = events.lock().unwrap().clone();
+        (ev, out)
+    }
+
+    fn deltas(events: &[ChatEvent]) -> String {
+        events.iter().filter_map(|e| if let ChatEvent::Delta { text } = e { Some(text.as_str()) } else { None }).collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_streams_and_is_stored() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![Script::Reply(vec!["[[emo:smile]] ", "سلام!"], EndReason::Stop)]);
+        let (ev, out) = turn(&svc, &fake, &cfg(), "  سلام  ").await;
+        assert_eq!(out, TurnOutcome::default());
+        assert!(matches!(&ev[0], ChatEvent::Start { model, .. } if model == "gemma4:e2b"));
+        assert_eq!(deltas(&ev), "[[emo:smile]] سلام!");
+        assert!(matches!(ev.last(), Some(ChatEvent::Done { reason: EndReason::Stop, usage: Some(_) })));
+
+        let req = &fake.requests.lock().unwrap()[0];
+        assert_eq!(req.messages[0].role, Role::System);
+        assert!(req.messages[0].content.starts_with("You are Aura"));
+        let last = req.messages.last().unwrap();
+        assert_eq!(last.content, "(Wednesday 2026-11-25 14:05 · 4 Azar 1405 · mood: neutral)\nسلام");
+        assert_eq!(req.options.num_ctx, 8192);
+        assert_eq!(req.options.num_predict, 200);
+
+        let h = svc.history();
+        assert_eq!(h.len(), 2);
+        assert_eq!((h[0].role, h[0].text.as_str()), (Role::User, "سلام"));
+        assert_eq!((h[1].role, h[1].text.as_str(), h[1].partial), (Role::Assistant, "[[emo:smile]] سلام!", false));
+    }
+
+    #[tokio::test]
+    async fn second_turn_sends_history_without_the_turn_line() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![Script::Reply(vec!["Hi."], EndReason::Stop), Script::Reply(vec!["Sure."], EndReason::Stop)]);
+        turn(&svc, &fake, &cfg(), "hello").await;
+        turn(&svc, &fake, &cfg(), "again").await;
+        let reqs = fake.requests.lock().unwrap();
+        let roles: Vec<_> = reqs[1].messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::System, Role::User, Role::Assistant, Role::User]);
+        assert_eq!(reqs[1].messages[1].content, "hello");
+        assert!(reqs[1].messages[3].content.ends_with("\nagain"));
+    }
+
+    #[tokio::test]
+    async fn empty_model_is_picked_and_reported() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![Script::Reply(vec!["Hi."], EndReason::Stop)]);
+        let (_, out) = turn(&svc, &fake, &AiSettings::default(), "hi").await;
+        assert_eq!(out.resolved_model.as_deref(), Some("gemma4:e2b"));
+    }
+
+    #[tokio::test]
+    async fn no_installed_model_is_model_missing() {
+        let svc = ChatService::new();
+        let mut fake = Fake::new(vec![]);
+        fake.models.clear();
+        let (ev, _) = turn(&svc, &fake, &AiSettings::default(), "hi").await;
+        assert!(matches!(ev.as_slice(), [ChatEvent::Error { kind: ErrorKind::ModelMissing, .. }]));
+    }
+
+    #[tokio::test]
+    async fn chat_mode_soft_stops_after_three_sentences() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![Script::Reply(vec!["One. Two. ", "Three. Four. Five."], EndReason::Stop)]);
+        let (ev, _) = turn(&svc, &fake, &cfg(), "tell me something").await;
+        assert_eq!(deltas(&ev), "One. Two. Three.");
+        assert!(matches!(ev.last(), Some(ChatEvent::Done { reason: EndReason::SoftStop, .. })));
+        assert_eq!(svc.history()[1].text, "One. Two. Three.");
+    }
+
+    #[tokio::test]
+    async fn detail_mode_gets_the_bigger_budget() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![Script::Reply(vec!["One. Two. Three. Four."], EndReason::Stop)]);
+        let (ev, _) = turn(&svc, &fake, &cfg(), "explain how Rust ownership works").await;
+        assert_eq!(deltas(&ev), "One. Two. Three. Four.");
+        assert_eq!(fake.requests.lock().unwrap()[0].options.num_predict, 600);
+    }
+
+    #[tokio::test]
+    async fn too_long_drops_history_and_retries_once() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![
+            Script::Reply(vec!["A."], EndReason::Stop),
+            Script::Reply(vec!["B."], EndReason::Stop),
+            Script::Fail(ErrorKind::TooLong),
+            Script::Reply(vec!["C."], EndReason::Stop),
+        ]);
+        turn(&svc, &fake, &cfg(), "1").await;
+        turn(&svc, &fake, &cfg(), "2").await;
+        let (ev, _) = turn(&svc, &fake, &cfg(), "3").await;
+        assert!(ev.iter().any(|e| matches!(e, ChatEvent::HistoryTrimmed { dropped: 2 })), "{ev:?}");
+        assert!(matches!(ev.last(), Some(ChatEvent::Done { .. })));
+        let reqs = fake.requests.lock().unwrap();
+        assert_eq!(reqs[2].messages.len(), 6); // system + 4 history + new
+        assert_eq!(reqs[3].messages.len(), 4); // oldest exchange dropped
+    }
+
+    #[tokio::test]
+    async fn too_long_twice_is_reported() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![Script::Reply(vec!["A."], EndReason::Stop), Script::Fail(ErrorKind::TooLong), Script::Fail(ErrorKind::TooLong)]);
+        turn(&svc, &fake, &cfg(), "1").await;
+        let (ev, _) = turn(&svc, &fake, &cfg(), "2").await;
+        assert!(matches!(ev.last(), Some(ChatEvent::Error { kind: ErrorKind::TooLong, .. })));
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_the_partial_reply() {
+        let svc = Arc::new(ChatService::new());
+        let fake = Arc::new(Fake::new(vec![Script::Hang(vec!["Half a "])]));
+        let (svc2, fake2) = (svc.clone(), fake.clone());
+        let task = tokio::spawn(async move { turn(&svc2, &fake2, &cfg(), "hi").await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        svc.cancel();
+        let (ev, _) = task.await.unwrap();
+        assert!(matches!(ev.last(), Some(ChatEvent::Error { kind: ErrorKind::Cancelled, .. })));
+        let h = svc.history();
+        assert_eq!((h[1].text.as_str(), h[1].partial), ("Half a ", true));
+    }
+
+    #[tokio::test]
+    async fn a_new_turn_cancels_the_running_one_and_keeps_order() {
+        let svc = Arc::new(ChatService::new());
+        let fake = Arc::new(Fake::new(vec![Script::Hang(vec!["Partial"]), Script::Reply(vec!["Second."], EndReason::Stop)]));
+        let (svc2, fake2) = (svc.clone(), fake.clone());
+        let first = tokio::spawn(async move { turn(&svc2, &fake2, &cfg(), "first").await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (ev, _) = turn(&svc, &fake, &cfg(), "second").await;
+        first.await.unwrap();
+        assert!(matches!(ev.last(), Some(ChatEvent::Done { .. })));
+        let texts: Vec<_> = svc.history().iter().map(|e| e.text.clone()).collect();
+        assert_eq!(texts, vec!["first", "Partial", "second", "Second."]);
+    }
+
+    #[tokio::test]
+    async fn clear_empties_history_and_window() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![Script::Reply(vec!["A."], EndReason::Stop), Script::Reply(vec!["B."], EndReason::Stop)]);
+        turn(&svc, &fake, &cfg(), "1").await;
+        svc.clear();
+        assert!(svc.history().is_empty());
+        turn(&svc, &fake, &cfg(), "2").await;
+        assert_eq!(fake.requests.lock().unwrap()[1].messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn small_model_context_shrinks_the_request() {
+        let svc = ChatService::new();
+        let mut fake = Fake::new(vec![Script::Reply(vec!["A."], EndReason::Stop)]);
+        fake.context_length = Some(4096);
+        turn(&svc, &fake, &cfg(), "hi").await;
+        let req = &fake.requests.lock().unwrap()[0];
+        assert_eq!(req.options.num_ctx, 4096);
+        assert!(!req.messages[0].content.contains("Examples of your voice"), "compact prompt below 8k");
+    }
+}

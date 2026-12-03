@@ -5,6 +5,8 @@ use serde::Serialize;
 pub const EVENT_CURSOR: &str = "aura://cursor";
 pub const EVENT_SCALE: &str = "aura://scale";
 pub const EVENT_VISIBILITY: &str = "aura://visibility";
+/// Open the chat box (global shortcut / tray). No payload.
+pub const EVENT_OPEN_CHAT: &str = "aura://open-chat";
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct CursorPayload {
