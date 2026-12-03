@@ -1,9 +1,9 @@
 //! Aura's persona: system prompt blocks, the per-turn context line and the reply mode.
 //!
-//! The prompt text lives in docs/CHARACTER.md (```` ```text prompt:<name> ```` fences and the affection-level
-//! table) and is compiled in from there, so the documented prompt, the token counter in tools/prompt_budget
-//! and the app can never drift apart. Phase 2 uses `core`, `extended` (num_ctx ≥ 8192), `relationship`
-//! (fixed at the starting level until the affection system lands in phase 3) and `turn`.
+//! The prompt text lives in docs/CHARACTER.md (```` ```text prompt:<name> ```` fences) and is compiled in
+//! from there, so the documented prompt, the token counter in tools/prompt_budget and the app can never
+//! drift apart. Phase 2 uses `core`, `extended` (num_ctx ≥ 8192) and `turn`; `memory` comes in phase 4.
+//! There is no affection/level system: Aura is the same companion from the first message.
 
 mod reply_mode;
 
@@ -17,39 +17,13 @@ const CHARACTER_MD: &str = include_str!("../../../docs/CHARACTER.md");
 /// `num_ctx` from which the standard (non-compact) prompt is used (docs/ARCHITECTURE.md, "بودجه Context").
 pub const STANDARD_CTX: u32 = 8192;
 
-/// Affection levels (docs/CHARACTER.md). Phase 2 always uses the starting level (score 15 → Reserved).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Level {
-    Reserved,
-    Cordial,
-    Friendly,
-    Close,
-    Trusted,
-}
-
-impl Level {
-    pub const START: Level = Level::Reserved;
-
-    fn name(self) -> &'static str {
-        match self {
-            Level::Reserved => "Reserved",
-            Level::Cordial => "Cordial",
-            Level::Friendly => "Friendly",
-            Level::Close => "Close",
-            Level::Trusted => "Trusted",
-        }
-    }
-}
-
 struct Blocks {
     core: String,
     extended: String,
-    relationship: String,
     turn: String,
-    levels: Vec<(String, String)>,
 }
 
-/// A Windows checkout may have CRLF line endings (git core.autocrlf); the fence/row parsing and the prompt
+/// A Windows checkout may have CRLF line endings (git core.autocrlf); the fence parsing and the prompt
 /// text must not depend on that.
 fn normalize_newlines(md: &str) -> String {
     md.replace("\r\n", "\n")
@@ -63,16 +37,6 @@ fn fence(md: &str, name: &str) -> Option<String> {
     Some(md[start..start + len].trim().to_string())
 }
 
-/// Instruction text for a level from the table row `| Reserved | `...` |`.
-fn level_row(md: &str, level: &str) -> Option<String> {
-    let prefix = format!("| {level} |");
-    let line = md.lines().find(|l| l.starts_with(&prefix))?;
-    let rest = &line[prefix.len()..];
-    let a = rest.find('`')? + 1;
-    let b = rest[a..].find('`')?;
-    Some(rest[a..a + b].trim().to_string())
-}
-
 fn blocks() -> &'static Blocks {
     static BLOCKS: OnceLock<Blocks> = OnceLock::new();
     BLOCKS.get_or_init(|| {
@@ -84,16 +48,10 @@ fn blocks() -> &'static Blocks {
                 String::new()
             })
         };
-        let levels = [Level::Reserved, Level::Cordial, Level::Friendly, Level::Close, Level::Trusted]
-            .iter()
-            .map(|l| (l.name().to_string(), level_row(md, l.name()).unwrap_or_default()))
-            .collect();
         Blocks {
             core: get("core"),
             extended: get("extended"),
-            relationship: get("relationship"),
             turn: get("turn"),
-            levels,
         }
     })
 }
@@ -108,17 +66,15 @@ fn fill(template: &str, vars: &[(&str, &str)]) -> String {
 
 /// The system message. Stable across turns (only `num_ctx` and the name change it), so Ollama's KV cache
 /// can reuse it.
-pub fn system_prompt(user_name: &str, num_ctx: u32, level: Level) -> String {
+pub fn system_prompt(user_name: &str, num_ctx: u32) -> String {
     let b = blocks();
     let name = user_name.trim();
     let name = if name.is_empty() { "the user" } else { name };
-    let instructions = b.levels.iter().find(|(n, _)| n == level.name()).map(|(_, t)| t.as_str()).unwrap_or("");
     let mut parts = vec![fill(&b.core, &[("user_name", name)])];
     if num_ctx >= STANDARD_CTX && !b.extended.is_empty() {
         parts.push(fill(&b.extended, &[("user_name", name)]));
     }
-    parts.push(fill(&b.relationship, &[("affection_level_name", level.name()), ("affection_level_instructions", instructions)]));
-    // `user_name` may still appear verbatim if the name is "the user": make the possessive read naturally.
+    // Without a name the template reads "the user": make the possessive read naturally.
     parts.join("\n\n").replace("the user's desktop companion", "a desktop companion")
 }
 
@@ -164,29 +120,34 @@ mod tests {
         let b = blocks();
         assert!(b.core.starts_with("You are Aura, {user_name}'s desktop companion"), "{}", b.core);
         assert!(b.extended.contains("Examples of your voice"));
-        assert!(b.relationship.contains("{affection_level_instructions}"));
         assert!(b.turn.contains("{local_datetime}"));
-        for (name, text) in &b.levels {
-            assert!(text.len() > 20, "level {name} has no instructions");
-            assert!(!text.contains('`') && !text.contains('|'));
+    }
+
+    #[test]
+    fn aura_is_a_long_time_companion_from_the_first_message() {
+        let p = system_prompt("Sara", 8192);
+        assert!(p.contains("You've known Sara for a long time"));
+        // no leftovers of the removed affection system
+        for gone in ["Closeness", "[[aff", "only just met", "emotional distance"] {
+            assert!(!p.contains(gone), "{gone:?} in:\n{p}");
         }
     }
 
     #[test]
     fn system_prompt_fills_every_placeholder() {
-        let p = system_prompt("Sara", 8192, Level::START);
+        let p = system_prompt("Sara", 8192);
         assert!(p.starts_with("You are Aura, Sara's desktop companion"));
         assert!(p.contains("Examples of your voice"));
-        assert!(p.contains("Closeness: Reserved. You've only just met."));
         assert!(!p.contains('{'), "unfilled placeholder in:\n{p}");
     }
 
     #[test]
     fn compact_prompt_drops_extended_below_8k_and_handles_no_name() {
-        let p = system_prompt("  ", 4096, Level::START);
+        let p = system_prompt("  ", 4096);
         assert!(p.starts_with("You are Aura, a desktop companion"));
+        assert!(p.contains("You've known the user for a long time"));
         assert!(!p.contains("Examples of your voice"));
-        assert!(p.len() < system_prompt("", 8192, Level::START).len());
+        assert!(p.len() < system_prompt("", 8192).len());
     }
 
     #[test]
@@ -206,12 +167,11 @@ mod tests {
 
     #[test]
     fn parsing_does_not_depend_on_line_endings() {
-        let lf = "intro\n```text prompt:core\nline one\nline two\n```\n| Reserved | `be polite` |\n";
+        let lf = "intro\n```text prompt:core\nline one\nline two\n```\nmore\n";
         let crlf = lf.replace('\n', "\r\n");
         assert_eq!(fence(&crlf, "core"), None); // what broke the Windows build
         let md = normalize_newlines(&crlf);
         assert_eq!(md, lf);
         assert_eq!(fence(&md, "core").as_deref(), Some("line one\nline two"));
-        assert_eq!(level_row(&md, "Reserved").as_deref(), Some("be polite"));
     }
 }

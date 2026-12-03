@@ -17,7 +17,6 @@ const toolWrapper = '# Tools\n\nYou may call one or more functions to assist wit
 const parts = {
   'core': fill(blocks.core ?? ''),
   'extended (>=8k)': fill(blocks.extended ?? ''),
-  'relationship': fill(blocks.relationship ?? ''),
   'memory (EN facts)': fill(blocks.memory ?? ''),
   'memory (FA facts)': fill(blocks.memory ?? '', { ...S.vars, facts: S.facts_fa }),
   'turn context': fill(blocks.turn ?? ''),
@@ -26,7 +25,7 @@ const parts = {
   'exchange FA': S.exchange_fa.join('\n'),
   'exchange EN': S.exchange_en.join('\n'),
 };
-const missing = ['core', 'relationship', 'memory', 'turn'].filter(b => !blocks[b]);
+const missing = ['core', 'memory', 'turn'].filter(b => !blocks[b]);
 if (missing.length) console.warn('missing prompt blocks in CHARACTER.md:', missing.join(', '));
 
 const tok = {
@@ -45,7 +44,7 @@ for (const r of table) console.log(pad(r));
 const get = (name, i) => table.find(r => r[0] === name)[2 + i];
 console.log(`\nbudget @ num_ctx=${numCtx}  (reply reserve 200 = chat mode, safety 10%)`);
 Object.keys(tok).forEach((name, i) => {
-  const sys = get('core', i) + get('relationship', i) + get('memory (EN facts)', i) + (numCtx >= 8192 ? get('extended (>=8k)', i) : 0) + PER_MSG;
+  const sys = get('core', i) + get('memory (EN facts)', i) + (numCtx >= 8192 ? get('extended (>=8k)', i) : 0) + PER_MSG;
   const avail = Math.floor(numCtx * 0.9) - 200 - sys - get('turn context', i);
   const ex = get('exchange FA', i) + 2 * PER_MSG;
   const noTools = avail, oneTool = avail - get('tools: 1 (router hit)', i), allTools = avail - get('tools: all 6', i);

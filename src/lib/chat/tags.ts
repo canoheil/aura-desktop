@@ -1,5 +1,6 @@
-// Inline tags in Aura's replies (docs/CHARACTER.md, "احساسات و انیمیشن‌ها"): [[emo:smile]], [[act:wave]],
-// [[aff:+1]]. They are removed from the displayed text and returned separately. Small local models get
+// Inline tags in Aura's replies (docs/CHARACTER.md, "احساسات و انیمیشن‌ها"): [[emo:smile]], [[act:wave]]
+// (and the retired [[aff:+1]], still stripped if a model writes it). They are removed from the displayed
+// text and returned separately. Small local models get
 // the format wrong, so these all count as tags too: [emo:smile], [[smile]], [[emo: Smile ]].
 //
 // TagStream works on streamed deltas: a tag split across deltas ("[[emo:sm" + "ile]]") is held back until it

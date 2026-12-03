@@ -397,7 +397,7 @@ impl ChatService {
         };
 
         // ── prompt ──
-        let system = Message::new(Role::System, persona::system_prompt(&cfg.user_name, num_ctx, persona::Level::START));
+        let system = Message::new(Role::System, persona::system_prompt(&cfg.user_name, num_ctx));
         let turn = Message::new(Role::User, format!("{}\n{}", persona::turn_line(clock.local), text));
         let fixed = message_tokens(&system) + message_tokens(&turn) + limits.num_predict as usize;
         let usable = (num_ctx as f32 * (1.0 - SAFETY_MARGIN)) as usize;
