@@ -12,7 +12,8 @@
 //   - immediate requests start now; everything else waits for the current loop cycle to end
 //   - one-shots are only interrupted by requests with priority >= INTERRUPT_PRIORITY (listening, error)
 //   - EVERY change of clip (and every return to rest) is a crossfade (`crossfadeMs`); frame steps inside a
-//     clip are plain `show`s. Hard cuts between clips read as a "slideshow" even when the poses match.
+//     clip are plain `show`s, or crossfades of the clip's `blend_ms` when it has one (slow face loops).
+//     Hard cuts between clips read as a "slideshow" even when the poses match.
 
 import { frameAt, type ActionDef } from './manifest';
 
@@ -40,7 +41,7 @@ export interface DirectorOutput {
 }
 
 export interface DirectorOptions {
-  actions: Record<string, Pick<ActionDef, 'durations_ms' | 'total_ms' | 'loop'>>;
+  actions: Record<string, Pick<ActionDef, 'durations_ms' | 'total_ms' | 'loop'> & Partial<Pick<ActionDef, 'blend_ms'>>>;
   rest: { action: string; frame: number };
   /** Which sprite action loops for each non-idle base state. */
   baseActions?: Partial<Record<Exclude<BaseState, 'idle'>, string>>;
@@ -292,9 +293,12 @@ export class Director {
     this.nextAccentAt = now + min + random() * (max - min);
   }
 
+  /** Next frame of the clip on screen (or the very first frame): a plain step, or a short dissolve. */
   private emit(action: string, frame: number): void {
     if (this.shown && this.shown.action === action && this.shown.frame === frame) return;
+    const blend = this.shown?.action === action ? (this.opts.actions[action]?.blend_ms ?? 0) : 0;
     this.shown = { action, frame };
-    this.out.show(action, frame);
+    if (blend > 0) this.out.crossfade(action, frame, blend);
+    else this.out.show(action, frame);
   }
 }

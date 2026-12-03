@@ -62,6 +62,20 @@ MOTION_MIN_AREA = 300    # px; drop isolated specks
 MOTION_GROW = 8          # px dilation: blur shrinks the detected blob, and the limb outline must be covered
 MOTION_FEATHER = 4.0     # px gaussian feather
 
+# Play order per action, when the generated order doesn't work. Only the face is taken from each frame (the
+# head stays the master's), so a frame whose drawn head is TILTED pastes a rotated face onto an upright head.
+# Batch 1 `listening` alternates upright/tilted every 100 ms (raw 1, 3, 5 tilt to alternating sides; face
+# distance to every other frame 9-11 vs ~6 inside the upright group), which reads as the head twitching
+# left-right while the user types. Raw 2 and 4 are upright but open-mouthed (reads as talking).
+# Fix: the upright closed-mouth frames only (0 ~ rest, 6/7 softer attentive eyes), held longer, and frame
+# steps cross-dissolved (`blend_ms`) so the slow changes don't pop. Frames left out are not shipped (the raw
+# ones stay in assets/).
+SEQUENCES: dict[str, dict] = {
+    "listening": {"order": [0, 6, 7, 6], "durations_ms": [700, 500, 900, 500], "blend_ms": 300},
+    # Same problem: raw 1, 2 (glance + tilt), 3 (face distance ~9 to the rest) and 5 (tilted, eyes half shut).
+    "thinking": {"order": [0, 4, 6, 7, 6, 4], "durations_ms": [600, 500, 600, 900, 500, 500], "blend_ms": 250},
+}
+
 
 def load(path: Path) -> np.ndarray:
     """Premultiplied float RGBA in 0..1."""
@@ -182,20 +196,28 @@ def main() -> None:
         outside = mask[..., 0] < 0.01
         leak = max(float(np.abs(o - master)[outside].max()) * 255 for o in out)
         print(f"{name:10s} {len(out):6d} {mean_step(placed):9.2f} {mean_step(out):9.2f} {leak:12.2f} {str(sorted({b for b in body})):>16s}"[:120])
-        frames = []
-        for fr, o in zip(d["frames"], out):
-            save(o, dst / fr)
-            frames.append(fr)
+        seq = SEQUENCES.get(name)
+        if seq:
+            order, durations = seq["order"], seq["durations_ms"]
+            if len(order) != len(durations) or not all(0 <= i < len(out) for i in order):
+                raise SystemExit(f"SEQUENCES[{name!r}]: bad order/durations")
+        else:
+            order, durations = list(range(len(out))), d["durations_ms"]
+        for i in sorted(set(order)):
+            save(out[i], dst / d["frames"][i])
+        played = [out[i] for i in order]
         out_actions[name] = {
-            "frames": frames,
-            "durations_ms": d["durations_ms"],
-            "total_ms": int(sum(d["durations_ms"])),
+            "frames": [d["frames"][i] for i in order],
+            "durations_ms": list(durations),
+            "total_ms": int(sum(durations)),
             "loop": d["loop"],
             "canvas": list(canvas),
             "anchor": list(anchor),
             "mode": "motion" if name in MOTION_ACTIONS else "face",
-            "qa": {"mean_step_raw": round(mean_step(placed), 2), "mean_step": round(mean_step(out), 2)},
+            "qa": {"mean_step_raw": round(mean_step(placed), 2), "mean_step": round(mean_step(played), 2)},
         }
+        if seq:
+            out_actions[name]["blend_ms"] = seq["blend_ms"]
 
     # Rest rig: clean base + blink overlay. The overlay is ONLY the closed eyes (premultiplied, feathered,
     # transparent elsewhere): the renderer draws it over the base with weight w, which is an exact
@@ -219,7 +241,7 @@ def main() -> None:
         "actions": out_actions,
     }
     (dst / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"\n-> {dst} (rest rig + {sum(len(a['frames']) for a in out_actions.values())} frames)")
+    print(f"\n-> {dst} (rest rig + {sum(len(set(a['frames'])) for a in out_actions.values())} frames)")
 
 
 if __name__ == "__main__":

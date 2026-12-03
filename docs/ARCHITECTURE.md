@@ -152,7 +152,7 @@ GetCursorPos + window rect
 window.set_ignore_cursor_events(bool)
 ```
 
-برای `isOpaqueAt` از هر فریم یه **ماسک آلفای کوچیک‌شده** (یک‌چهارم اندازه) موقع لود ساخته می‌شه. ۸۴ فریم در این اندازه حدود ۶۵۰ کیلوبایت حافظه می‌گیرن.
+برای `isOpaqueAt` از هر فریم یه **ماسک آلفای کوچیک‌شده** (یک‌چهارم اندازه) موقع لود ساخته می‌شه. ۷۵ فریم در این اندازه حدود ۶۵۰ کیلوبایت حافظه می‌گیرن.
 
 ---
 
@@ -176,7 +176,7 @@ export interface SpriteRenderer {
 
 - **PixiJS v8:** سه `Mesh` (فریم قبلی برای crossfade، فریم فعلی، چشم‌های بسته) که **یه** `MeshGeometry` مشترک دارن؛ `rig.ts` هر تیک رأس‌های این شبکه رو جابه‌جا می‌کنه (تاب مو، سینه). هاله پشت کاراکتر کشیده می‌شه.
 - **FPS:** بدون سقف (نرخ تازه‌سازی صفحه). `ticker.maxFPS` توی Pixi فریم‌ها رو نامنظم نگه می‌داره.
-- **crossfade:** فقط موقع fade، روی بدن یه `AlphaFilter` (لایه جدا) فعال می‌شه؛ فریم قبلی با 1−t و فریم جدید با t و `blendMode: 'add'` = لرپ دقیق premultiplied.
+- **crossfade:** برای هر عوض شدن کلیپ، و برای قدم‌های داخل کلیپ‌هایی که `blend_ms` دارن (listening، thinking). فقط موقع fade، روی بدن یه `AlphaFilter` (لایه جدا) فعال می‌شه؛ فریم قبلی با 1−t و فریم جدید با t و `blendMode: 'add'` = لرپ دقیق premultiplied.
 - **texture و آلفا (`textures.ts`):** WebGL فلگ `UNPACK_PREMULTIPLY_ALPHA` رو برای ImageBitmap نادیده می‌گیره؛ پس تصویر موقع decode با `premultiplyAlpha: 'premultiply'` ساخته می‌شه و texture با `alphaMode: 'premultiplied-alpha'` علامت می‌خوره (علت خط سفید دور Aura همین بود). فیلتر `linear` با mipmap.
 - **HiDPI:** بوم با `devicePixelRatio` ساخته می‌شه. روی مقیاس ۱۵۰٪ ویندوز، اسپرایت ۱.۵ برابر بزرگ می‌شه (بخش رزولوشن در [SPRITES.md](SPRITES.md#️-محدودیتهای-شناختهشده)).
 

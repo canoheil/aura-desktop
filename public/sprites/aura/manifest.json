@@ -2,7 +2,7 @@
   "schema": "aura.sprites.v2",
   "character": "aura",
   "source_imported_at": "2026-12-02T20:50:14Z",
-  "stabilized_at": "2026-12-03T10:58:22Z",
+  "stabilized_at": "2026-12-03T15:08:49Z",
   "rest": {
     "base": "rest/base.png",
     "blink": "rest/blink.png",
@@ -154,25 +154,17 @@
     "listening": {
       "frames": [
         "listening/listening_00.png",
-        "listening/listening_01.png",
-        "listening/listening_02.png",
-        "listening/listening_03.png",
-        "listening/listening_04.png",
-        "listening/listening_05.png",
         "listening/listening_06.png",
-        "listening/listening_07.png"
+        "listening/listening_07.png",
+        "listening/listening_06.png"
       ],
       "durations_ms": [
-        100,
-        100,
-        100,
-        100,
-        100,
-        100,
-        100,
-        100
+        700,
+        500,
+        900,
+        500
       ],
-      "total_ms": 800,
+      "total_ms": 2600,
       "loop": true,
       "canvas": [
         271,
@@ -185,8 +177,9 @@
       "mode": "face",
       "qa": {
         "mean_step_raw": 16.07,
-        "mean_step": 0.14
-      }
+        "mean_step": 0.1
+      },
+      "blend_ms": 300
     },
     "sad": {
       "frames": [
@@ -273,25 +266,21 @@
     "thinking": {
       "frames": [
         "thinking/thinking_00.png",
-        "thinking/thinking_01.png",
-        "thinking/thinking_02.png",
-        "thinking/thinking_03.png",
         "thinking/thinking_04.png",
-        "thinking/thinking_05.png",
         "thinking/thinking_06.png",
-        "thinking/thinking_07.png"
+        "thinking/thinking_07.png",
+        "thinking/thinking_06.png",
+        "thinking/thinking_04.png"
       ],
       "durations_ms": [
-        167,
-        166,
-        167,
-        167,
-        166,
-        167,
-        167,
-        166
+        600,
+        500,
+        600,
+        900,
+        500,
+        500
       ],
-      "total_ms": 1333,
+      "total_ms": 3600,
       "loop": true,
       "canvas": [
         271,
@@ -304,8 +293,9 @@
       "mode": "face",
       "qa": {
         "mean_step_raw": 11.42,
-        "mean_step": 0.14
-      }
+        "mean_step": 0.1
+      },
+      "blend_ms": 250
     },
     "wave": {
       "frames": [

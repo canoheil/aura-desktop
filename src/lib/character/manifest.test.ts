@@ -16,7 +16,14 @@ describe('parseManifest', () => {
     const m = parseManifest(good());
     expect(m.actions.idle.total_ms).toBe(167);
     expect(m.actions.idle.mode).toBe('face');
+    expect(m.actions.idle.blend_ms).toBe(0);
     expect(m.rest.blink).toBe('rest/blink.png');
+  });
+
+  it('reads an optional per-clip blend_ms', () => {
+    const raw: any = good();
+    raw.actions.idle.blend_ms = 300;
+    expect(parseManifest(raw).actions.idle.blend_ms).toBe(300);
   });
 
   it('treats a missing blink as "no blinking" and a missing mode as face', () => {
@@ -41,6 +48,7 @@ describe('parseManifest', () => {
     ['canvas differs from rest', (m: any) => (m.actions.idle.canvas = [272, 456]), /differ from rest/],
     ['anchor differs from rest', (m: any) => (m.actions.idle.anchor = [141, 451]), /differ from rest/],
     ['mode', (m: any) => (m.actions.idle.mode = 'dance'), /mode/],
+    ['blend_ms', (m: any) => (m.actions.idle.blend_ms = -1), /blend_ms/],
     ['reserved name', (m: any) => (m.actions['@rest'] = m.actions.idle), /reserved/],
   ])('rejects bad %s', (_name, mutate, msg) => {
     const m = good();
@@ -49,15 +57,20 @@ describe('parseManifest', () => {
     expect(() => parseManifest(m)).toThrow(msg);
   });
 
-  it('accepts the real repository manifest (84 frames + rest rig, files exist)', () => {
+  it('accepts the real repository manifest (75 frame files + rest rig, files exist)', () => {
     const dir = new URL('../../../public/sprites/aura/', import.meta.url);
     const m = parseManifest(JSON.parse(readFileSync(new URL('manifest.json', dir), 'utf8')));
     const frames = Object.values(m.actions).flatMap((a) => a.frames);
-    expect(frames.length).toBe(84);
+    expect(new Set(frames).size).toBe(75);
     for (const f of [...frames, m.rest.base, m.rest.blink!]) expect(() => readFileSync(new URL(f, dir))).not.toThrow();
     expect(m.actions.error.loop).toBe(false);
     expect(m.actions.wave.mode).toBe('motion');
     expect(m.actions.talk.mode).toBe('face');
+    // Upright frames only, slow, dissolved: the tilted generated frames read as the head twitching left-right.
+    for (const a of ['listening', 'thinking']) {
+      expect(m.actions[a].blend_ms).toBeGreaterThan(0);
+      expect(Math.min(...m.actions[a].durations_ms)).toBeGreaterThanOrEqual(m.actions[a].blend_ms);
+    }
   });
 });
 

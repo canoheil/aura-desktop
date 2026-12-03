@@ -26,6 +26,9 @@ export interface ActionDef {
   anchor: [number, number];
   /** 'face': only the face changes between frames; 'motion': a body part moves too (wave). Informational. */
   mode: ActionMode;
+  /** Cross-dissolve between consecutive frames of this clip, in ms. 0 (default) = plain frame steps. Used by
+   *  slow face loops (listening, thinking), where a hard step every ~0.6 s reads as a twitch. */
+  blend_ms: number;
 }
 
 export interface RestDef {
@@ -75,7 +78,7 @@ export function parseManifest(json: unknown): SpriteManifest {
   for (const [name, raw] of Object.entries(json.actions)) {
     if (!isObj(raw)) throw new ManifestError(`action "${name}" is not an object`);
     if (name === REST_ACTION) throw new ManifestError(`action name "${name}" is reserved`);
-    const { frames, durations_ms, loop, canvas, anchor, mode } = raw;
+    const { frames, durations_ms, loop, canvas, anchor, mode, blend_ms } = raw;
     if (!Array.isArray(frames) || frames.length === 0 || !frames.every((f) => typeof f === 'string' && f.length > 0))
       throw new ManifestError(`action "${name}": frames must be a non-empty string array`);
     if (
@@ -91,6 +94,8 @@ export function parseManifest(json: unknown): SpriteManifest {
     if (!samePair(canvas, restDef.canvas) || !samePair(anchor, restDef.anchor))
       throw new ManifestError(`action "${name}": canvas/anchor differ from rest (re-run tools/stabilize_sprites.py)`);
     if (mode !== undefined && mode !== 'face' && mode !== 'motion') throw new ManifestError(`action "${name}": bad mode`);
+    if (blend_ms !== undefined && !(typeof blend_ms === 'number' && Number.isFinite(blend_ms) && blend_ms >= 0))
+      throw new ManifestError(`action "${name}": blend_ms must be a non-negative number`);
     actions[name] = {
       frames: frames as string[],
       durations_ms: durations_ms as number[],
@@ -99,6 +104,7 @@ export function parseManifest(json: unknown): SpriteManifest {
       canvas,
       anchor,
       mode: mode === 'motion' ? 'motion' : 'face',
+      blend_ms: (blend_ms as number | undefined) ?? 0,
     };
   }
 

@@ -214,6 +214,25 @@ describe('Director: crossfades', () => {
     d.greet(0);
     expect(fadeMs).toEqual([333]);
   });
+
+  it("dissolves frame steps of a clip that has blend_ms, with that length; plain steps otherwise", () => {
+    const { d, log, fadeMs, tick } = setup({ actions: { ...actions, listening: { ...clip(2), blend_ms: 60 } } });
+    d.setBase('listening', 0);
+    tick(0, 390);
+    expect(log.slice(1)).toEqual([
+      ['fade', 'listening', 0],
+      ['fade', 'listening', 1],
+      ['fade', 'listening', 0],
+      ['fade', 'listening', 1],
+    ]);
+    expect(fadeMs).toEqual([200, 60, 60, 60]); // entering the clip still uses crossfadeMs
+    d.setBase('talk', 400);
+    tick(400, 590);
+    expect(log.slice(5)).toEqual([
+      ['fade', 'talk', 0],
+      ['show', 'talk', 1],
+    ]);
+  });
 });
 
 describe('Director: debug loop', () => {
