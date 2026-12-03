@@ -17,7 +17,12 @@ vi.mock('../ipc/chat', () => ({
   aiStatus: vi.fn(async () => ({ reachable: backend.reachable, version: '0.40.19', baseUrl: 'http://127.0.0.1:11434', model: '', error: null })),
 }));
 
+vi.mock('../ipc/settings', () => ({
+  settingsOpen: vi.fn(async () => {}),
+}));
+
 const { ChatController } = await import('./chat.svelte');
+const { settingsOpen } = await import('../ipc/settings');
 const { STRINGS } = await import('./lang');
 
 let calls: string[];
@@ -145,7 +150,7 @@ describe('ChatController', () => {
     expect(calls).toContain('error');
     expect(chat.online).toBe(false);
     expect(chat.phase).toBe('idle');
-    expect(chat.bubble).toEqual({ text: STRINGS.en.err.unreachable, typing: false, note: null, error: true });
+    expect(chat.bubble).toEqual({ text: STRINGS.en.err.unreachable, typing: false, note: null, error: true, settings: true });
     expect(calls[calls.length - 1]).toBe('halo:offline');
 
     const emit2 = send('hi again');
@@ -167,7 +172,7 @@ describe('ChatController', () => {
     emit = send('again');
     emit({ type: 'delta', text: 'There was' });
     emit({ type: 'error', kind: 'timeout', message: 'no data for 120s' });
-    expect(chat.bubble).toEqual({ text: 'There was', typing: false, note: STRINGS.en.err.timeout, error: false });
+    expect(chat.bubble).toEqual({ text: 'There was', typing: false, note: STRINGS.en.err.timeout, error: false, settings: false });
   });
 
   it('ignores events of a reply that was replaced by a newer message', () => {
@@ -209,5 +214,33 @@ describe('ChatController', () => {
     chat.draft = '';
     chat.blurred();
     expect(chat.inputOpen).toBe(false);
+  });
+
+  it('says the first hello with a wave after the setup', () => {
+    chat.firstHello();
+    expect(calls).toEqual(['greet', 'halo:happy']);
+    expect(chat.bubble).toEqual({ text: STRINGS.en.firstHello, typing: false, note: null, error: false });
+    vi.advanceTimersByTime(9000);
+    expect(calls.at(-1)).toBe('halo:calm');
+    vi.advanceTimersByTime(30_000);
+    expect(chat.bubble).toBeNull();
+  });
+
+  it('a missing model offers the settings window', () => {
+    const emit = send('hi');
+    emit({ type: 'error', kind: 'model_missing', message: 'model "gemma4:e2b" not found, try pulling it first' });
+    expect(chat.bubble?.settings).toBe(true);
+    chat.openSettings();
+    expect(settingsOpen).toHaveBeenCalledOnce();
+  });
+
+  it('follows ai-status events', () => {
+    chat.applyStatus({ reachable: false, version: null, baseUrl: 'http://127.0.0.1:11434', model: '', error: { kind: 'unreachable', message: 'refused' } });
+    expect(chat.online).toBe(false);
+    expect(calls.at(-1)).toBe('halo:offline');
+    chat.applyStatus({ reachable: true, version: '0.40.19', baseUrl: 'http://127.0.0.1:11434', model: 'gemma4:e4b', error: null });
+    expect(chat.online).toBe(true);
+    expect(chat.model).toBe('gemma4:e4b');
+    expect(calls.at(-1)).toBe('halo:calm');
   });
 });

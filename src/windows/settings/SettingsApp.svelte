@@ -1,0 +1,235 @@
+<script lang="ts">
+  // Settings window root: the first-run setup until it's finished or skipped, then the tabbed settings.
+  // Only "سرویس AI" and "درباره" exist so far; the other tabs are listed for the road ahead (docs/PLAN.md).
+  import { onMount } from 'svelte';
+  import { frontendReady } from '../../lib/ipc';
+  import { closeThisWindow, onSettingsChanged, settingsGet, type Settings } from '../../lib/ipc/settings';
+  import { AiForm } from '../../lib/settings/form.svelte';
+  import AiTab from './AiTab.svelte';
+  import Setup from './Setup.svelte';
+
+  type Tab = 'ai' | 'persona' | 'behavior' | 'look' | 'tools' | 'memory' | 'about';
+  const TABS: { id: Tab; label: string; icon: string; ready: boolean }[] = [
+    { id: 'ai', label: 'سرویس AI', icon: '✦', ready: true },
+    { id: 'persona', label: 'شخصیت', icon: '♡', ready: false },
+    { id: 'behavior', label: 'رفتار', icon: '◔', ready: false },
+    { id: 'look', label: 'ظاهر', icon: '◐', ready: false },
+    { id: 'tools', label: 'ابزارها', icon: '⚒', ready: false },
+    { id: 'memory', label: 'حافظه', icon: '❖', ready: false },
+    { id: 'about', label: 'درباره', icon: 'ℹ', ready: true },
+  ];
+
+  let form = $state<AiForm | null>(null);
+  let mode = $state<'setup' | 'settings'>('settings');
+  let tab = $state<Tab>('ai');
+  let loadError = $state<string | null>(null);
+  let toast = $state<string | null>(null);
+  let toastTimer = 0;
+
+  function showToast(text: string): void {
+    toast = text;
+    clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => (toast = null), 2600);
+  }
+
+  onMount(() => {
+    let unlisten = () => {};
+    void (async () => {
+      try {
+        const s: Settings = await settingsGet();
+        form = new AiForm(s.ai);
+        mode = s.firstRunDone ? 'settings' : 'setup';
+        unlisten = await onSettingsChanged((next) => form?.external(next.ai));
+      } catch (e) {
+        loadError = String(e);
+      }
+      // Next frame: the first paint is ready, so showing the (hidden) window can't flash white.
+      requestAnimationFrame(() => void frontendReady());
+    })();
+    return () => unlisten();
+  });
+
+  async function setupFinished(how: 'done' | 'skipped'): Promise<void> {
+    if (how === 'done') {
+      showToast('Aura اومد! 👋');
+      setTimeout(() => void closeThisWindow(), 1200);
+    }
+    mode = 'settings';
+  }
+
+  async function save(): Promise<void> {
+    if (form && (await form.save())) showToast('ذخیره شد');
+  }
+
+  function onKey(e: KeyboardEvent): void {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && form?.dirty) {
+      e.preventDefault();
+      void save();
+    }
+  }
+</script>
+
+<svelte:window onkeydown={onKey} />
+
+{#if loadError}
+  <p class="fatal">تنظیمات خونده نشد: <span class="ltr">{loadError}</span></p>
+{:else if form && mode === 'setup'}
+  <Setup {form} onfinish={setupFinished} />
+{:else if form}
+  <div class="shell">
+    <nav class="sidebar" aria-label="بخش‌ها">
+      <div class="brand">Aura <span>تنظیمات</span></div>
+      {#each TABS as t (t.id)}
+        <button
+          type="button"
+          class="tab"
+          class:active={tab === t.id}
+          disabled={!t.ready}
+          title={t.ready ? undefined : 'به‌زودی'}
+          aria-current={tab === t.id ? 'page' : undefined}
+          onclick={() => (tab = t.id)}
+        >
+          <span class="icon" aria-hidden="true">{t.icon}</span>
+          {t.label}
+          {#if !t.ready}<span class="soon">به‌زودی</span>{/if}
+        </button>
+      {/each}
+    </nav>
+
+    <div class="content">
+      <div class="scroll">
+        {#if tab === 'ai'}
+          <AiTab {form} />
+        {:else if tab === 'about'}
+          <section class="card about">
+            <h2>Aura Desktop</h2>
+            <p>همدم انیمه‌ای که روی دسکتاپ ویندوزت زندگی می‌کنه. همه‌چیز لوکال اجرا می‌شه: مدل روی Ollama خودت، تنظیمات و گفتگو روی همین سیستم.</p>
+            <p class="hint">نسخه <span class="ltr">0.1.0</span> · فاز ۲ (چت با Ollama)</p>
+            <p class="hint">میانبر چت: <span class="ltr kbd">Ctrl+Alt+A</span> · یا روی Aura کلیک کن.</p>
+          </section>
+        {/if}
+      </div>
+
+      {#if form.dirty || form.error}
+        <div class="savebar" role="region" aria-label="ذخیره تغییرات">
+          {#if form.error}
+            <span class="error-text grow">ذخیره نشد: {form.error}</span>
+          {:else}
+            <span class="grow">تغییرات ذخیره نشده</span>
+          {/if}
+          <button type="button" class="btn ghost" onclick={() => form?.revert()} disabled={form.saving}>برگردون</button>
+          <button type="button" class="btn primary" onclick={save} disabled={form.saving || !form.dirty}>{form.saving ? 'ذخیره…' : 'ذخیره'}</button>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+{#if toast}
+  <div class="toast" role="status">{toast}</div>
+{/if}
+
+<style>
+  .shell {
+    display: flex;
+    height: 100%;
+  }
+  .sidebar {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: 2px;
+    width: 190px;
+    padding: 18px 10px;
+    border-inline-end: 1px solid var(--line);
+    background: var(--bg-2);
+  }
+  .brand {
+    margin: 0 10px 14px;
+    font-size: 18px;
+    font-weight: 750;
+    letter-spacing: 0.3px;
+  }
+  .brand span {
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 400;
+  }
+  .tab {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 10px;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    cursor: pointer;
+    text-align: start;
+  }
+  .tab:hover:not(:disabled) {
+    background: rgba(185, 168, 240, 0.08);
+  }
+  .tab.active {
+    background: rgba(140, 140, 240, 0.18);
+    color: #fff;
+  }
+  .tab:disabled {
+    color: var(--faint);
+    cursor: default;
+  }
+  .icon {
+    width: 18px;
+    color: var(--accent);
+    text-align: center;
+  }
+  .tab:disabled .icon {
+    color: inherit;
+  }
+  .soon {
+    margin-inline-start: auto;
+    font-size: 10.5px;
+  }
+  .content {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .scroll {
+    flex: 1;
+    padding: 22px 26px 28px;
+    overflow-y: auto;
+  }
+  .savebar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 26px;
+    border-top: 1px solid var(--line);
+    background: var(--bg-2);
+  }
+  .about p {
+    margin: 0 0 8px;
+  }
+  .kbd {
+    padding: 0 6px;
+    border: 1px solid var(--line-strong);
+    border-radius: 5px;
+    font-size: 12px;
+  }
+  .toast {
+    position: fixed;
+    bottom: 64px;
+    left: 50%;
+    padding: 8px 18px;
+    border: 1px solid var(--line-strong);
+    border-radius: 99px;
+    background: var(--card-2);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+    transform: translateX(-50%);
+  }
+  .fatal {
+    margin: 24px;
+    color: var(--bad);
+  }
+</style>

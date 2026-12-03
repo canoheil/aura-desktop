@@ -28,6 +28,9 @@
       {#if b.note}
         <p class="note" dir="auto">{b.note}{#if b.typing && !b.text}<span class="dots" aria-hidden="true"></span>{/if}</p>
       {/if}
+      {#if b.settings && !b.typing}
+        <button class="action" type="button" onclick={() => chat.openSettings()}>{chat.t.openSettings}</button>
+      {/if}
     </div>
     {#if !b.typing}
       <button class="close icon-btn" type="button" title={chat.t.close} aria-label={chat.t.close} onclick={() => chat.dismissBubble()}>
@@ -70,6 +73,20 @@
     overflow-y: auto;
     scrollbar-width: thin;
     scrollbar-color: rgba(185, 168, 240, 0.35) transparent;
+  }
+  .action {
+    margin-top: 6px;
+    padding: 2px 12px;
+    border: 1px solid rgba(185, 168, 240, 0.45);
+    border-radius: 99px;
+    background: rgba(110, 139, 245, 0.18);
+    color: inherit;
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .action:hover {
+    background: rgba(110, 139, 245, 0.3);
   }
   p {
     margin: 0;

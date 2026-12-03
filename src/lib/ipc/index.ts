@@ -12,6 +12,9 @@ export const EVENTS = {
   scale: 'aura://scale',
   visibility: 'aura://visibility',
   openChat: 'aura://open-chat',
+  settingsChanged: 'aura://settings-changed',
+  aiStatus: 'aura://ai-status',
+  firstHello: 'aura://first-hello',
 } as const;
 
 export interface AppState {

@@ -275,15 +275,19 @@ type ChatEvent =
 | `history_list` / `history_clear` | تاریخچه |
 | `ai_status` | آیا Ollama در دسترسه، نسخه‌ش چیه، مدل فعلی کدومه |
 | `ai_models` / `ai_model_caps` | لیست مدل‌ها و قابلیت‌های هر مدل |
-| `ai_pull_model` | دانلود مدل با نمایش پیشرفت (Channel) |
-| `settings_get` / `settings_set` | تنظیمات (شامل آدرس Ollama، مدل، num_ctx، keep_alive، think) |
+| `ai_pull_model` / `ai_pull_cancel` | دانلود مدل با نمایش پیشرفت (Channel)، قابل لغو و ادامه |
+| `ai_test_model` / `ai_test_cancel` | تست شخصیت (Channel)، بیرون از تاریخچه گفتگو |
+| `settings_get` / `settings_set` | تنظیمات (شامل آدرس Ollama، مدل، num_ctx، keep_alive، think). `settings_set` فقط `ai` و `firstRunDone` رو می‌گیره، نه اندازه و جای پنجره |
+| `settings_open` / `open_external` | باز کردن پنجره تنظیمات / باز کردن چند لینک ثابت (صفحه دانلود Ollama) در مرورگر |
 | `memory_facts_list` / `memory_fact_update` / `memory_fact_delete` | حافظه |
 | `tool_confirm` | پاسخ کاربر به درخواست مجوز |
 | `set_click_through` | Click-through |
 
 ### رویدادهای سراسری (Rust → Frontend)
 
-`cursor`، `proactive_message`، `reminder_due`، `ai_status_changed`، `settings_changed`
+`cursor`، `proactive_message`، `reminder_due`، `ai_status_changed` (`aura://ai-status`)، `settings_changed` (`aura://settings-changed`)، `first_hello` (`aura://first-hello`، بعد از اولین اجرا: Aura دست تکون می‌ده و سلام می‌کنه)
+
+> `ai_status` و `ai_models` و `ai_model_caps` و `ai_pull_model` یه `baseUrl` اختیاری هم می‌گیرن تا پنجره تنظیمات بتونه آدرسی رو که هنوز ذخیره نشده امتحان کنه.
 
 ---
 

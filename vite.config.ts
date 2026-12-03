@@ -1,4 +1,5 @@
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 
 // Tauri expects a fixed dev port (src-tauri/tauri.conf.json → build.devUrl).
@@ -21,5 +22,12 @@ export default defineConfig({
     target: 'chrome110',
     minify: !process.env.TAURI_ENV_DEBUG,
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
+    // Two windows: the transparent character window and the settings window (src-tauri/src/lib.rs).
+    rolldownOptions: {
+      input: {
+        main: fileURLToPath(new URL('./index.html', import.meta.url)),
+        settings: fileURLToPath(new URL('./settings.html', import.meta.url)),
+      },
+    },
   },
 });

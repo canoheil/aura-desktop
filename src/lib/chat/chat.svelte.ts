@@ -9,7 +9,8 @@
 //   error                    → error animation + an in-character line; unreachable → offline halo
 import type { BaseState } from '../character/Director';
 import type { HaloState } from '../character/halo';
-import { aiStatus, chatCancel, chatSend, historyClear, historyList, type ChatEvent, type EndReason, type ErrorKind, type HistoryEntry } from '../ipc/chat';
+import { aiStatus, chatCancel, chatSend, historyClear, historyList, type AiStatus, type ChatEvent, type EndReason, type ErrorKind, type HistoryEntry } from '../ipc/chat';
+import { settingsOpen } from '../ipc/settings';
 import { emotionReaction, type EmotionAction, type EmotionReaction } from './emotionMap';
 import { detectLang, STRINGS, systemLang, type Lang, type Strings } from './lang';
 import { errorLine, readingTimeMs } from './lines';
@@ -33,6 +34,8 @@ export interface Bubble {
   /** Muted line under the text ("waking up…", "cut off"). */
   note: string | null;
   error: boolean;
+  /** Offer a button that opens the settings window (Ollama missing, model not installed). */
+  settings?: boolean;
 }
 
 export const MAX_INPUT = 2000;
@@ -255,7 +258,8 @@ export class ChatController {
     console.warn(`[aura] chat error (${kind}): ${message}`);
     this.hooks.error();
     const line = errorLine(this.t, kind, message, this.model);
-    this.bubble = partial ? { text: partial, typing: false, note: line, error: false } : { text: line, typing: false, note: null, error: true };
+    const settings = kind === 'unreachable' || kind === 'model_missing';
+    this.bubble = partial ? { text: partial, typing: false, note: line, error: false, settings } : { text: line, typing: false, note: null, error: true, settings };
     if (kind === 'unreachable') this.online = false;
     this.endTurn('calm');
     void this.refreshHistory();
@@ -290,6 +294,22 @@ export class ChatController {
     }, ms);
   }
 
+  /** First-run setup finished: wave and say hello (no model call, so it works whatever the model does). */
+  firstHello(): void {
+    if (this.phase !== 'idle') return;
+    this.hooks.greet();
+    this.applyHalo('happy');
+    clearTimeout(this.timers.mood);
+    this.timers.mood = window.setTimeout(() => this.phase === 'idle' && this.applyHalo('calm'), MOOD_HOLD_MS);
+    this.bubble = { text: this.t.firstHello, typing: false, note: null, error: false };
+    this.scheduleHide(readingTimeMs(this.bubble.text.length) + 4000);
+    void this.checkStatus();
+  }
+
+  openSettings(): void {
+    void settingsOpen();
+  }
+
   dismissBubble(): void {
     clearTimeout(this.timers.hide);
     if (this.phase === 'idle') this.bubble = null;
@@ -321,13 +341,17 @@ export class ChatController {
 
   async checkStatus(): Promise<void> {
     try {
-      const s = await aiStatus();
-      const was = this.online;
-      this.online = s.reachable;
-      if (s.model) this.model = s.model;
-      if (was !== this.online && this.phase === 'idle') this.applyHalo('calm');
+      this.applyStatus(await aiStatus());
     } catch (e) {
       console.warn('[aura] ai_status failed', e);
     }
+  }
+
+  /** A status from a poll or from the `ai-status` event (settings saved, Ollama came back). */
+  applyStatus(s: AiStatus): void {
+    const was = this.online;
+    this.online = s.reachable;
+    if (s.model) this.model = s.model;
+    if (was !== this.online && this.phase === 'idle') this.applyHalo('calm');
   }
 }

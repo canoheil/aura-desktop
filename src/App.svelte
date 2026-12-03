@@ -7,6 +7,7 @@
   import type { SpriteRenderer } from './lib/character/SpriteRenderer';
   import { frontendReady, getAppState, isTauri, onScale, onVisibility } from './lib/ipc';
   import { onOpenChat } from './lib/ipc/chat';
+  import { onAiStatus, onFirstHello } from './lib/ipc/settings';
 
   // Debug panel: always in a plain browser; in Tauri only when started with AURA_DEBUG=1 (or ?debug).
   const forceDebug = new URLSearchParams(location.search).has('debug');
@@ -28,6 +29,8 @@
       unlisteners.push(await onScale((v) => (scale = v)));
       unlisteners.push(await onVisibility((visible) => renderer?.setPaused(!visible)));
       unlisteners.push(await onOpenChat(() => chat?.openInput()));
+      unlisteners.push(await onAiStatus((st) => chat?.applyStatus(st)));
+      unlisteners.push(await onFirstHello(() => chat?.firstHello()));
     })();
     const onBlur = () => chat?.blurred();
     window.addEventListener('blur', onBlur);

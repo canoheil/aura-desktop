@@ -38,6 +38,9 @@ export interface Strings {
   partial: string;
   wakingUp: string;
   offline: string;
+  /** First words after the setup (with a wave). */
+  firstHello: string;
+  openSettings: string;
   /** Aura's own lines for errors and notes (spoken in character, short). */
   err: {
     unreachable: string;
@@ -67,10 +70,12 @@ export const STRINGS: Record<Lang, Strings> = {
     partial: 'نصفه',
     wakingUp: 'دارم بیدار می‌شم…',
     offline: 'Ollama در دسترس نیست',
+    firstHello: 'سلام! من اینجام. هر وقت خواستی روم کلیک کن یا Ctrl+Alt+A رو بزن.',
+    openSettings: 'تنظیمات',
     err: {
       unreachable: 'به Ollama وصل نمی‌شم. روشنه؟',
-      modelMissing: (m) => `مدل ${m || 'انتخاب‌شده'} نصب نیست. با «ollama pull ${m || 'gemma4:e2b'}» نصبش کن.`,
-      noModels: 'هیچ مدلی نصب نیست. با «ollama pull gemma4:e2b» یکی نصب کن.',
+      modelMissing: (m) => `مدل ${m || 'انتخاب‌شده'} نصب نیست. از تنظیمات دانلودش کن یا یکی دیگه انتخاب کن.`,
+      noModels: 'هیچ مدلی نصب نیست. از تنظیمات یکی دانلود کن.',
       tooLong: 'این یکی برام زیادی طولانیه. کوتاه‌ترش کن.',
       timeout: 'خیلی طول کشید… یه بار دیگه بپرس.',
       provider: 'یه چیزی خراب شد. شاید این مدل برای این سیستم سنگینه؛ یه مدل کوچیک‌تر یا num_ctx کمتر رو امتحان کن.',
@@ -93,10 +98,12 @@ export const STRINGS: Record<Lang, Strings> = {
     partial: 'cut off',
     wakingUp: 'Waking up…',
     offline: 'Ollama is not reachable',
+    firstHello: "Hi! I'm here. Click me or press Ctrl+Alt+A whenever you want to talk.",
+    openSettings: 'Settings',
     err: {
       unreachable: "I can't reach Ollama. Is it running?",
-      modelMissing: (m) => `The model ${m || ''} isn't installed. Run "ollama pull ${m || 'gemma4:e2b'}".`.replace('  ', ' '),
-      noModels: 'No model is installed. Run "ollama pull gemma4:e2b".',
+      modelMissing: (m) => `The model ${m || ''} isn't installed. Download it or pick another one in Settings.`.replace('  ', ' '),
+      noModels: 'No model is installed. Download one in Settings.',
       tooLong: "That's too long for me. Try something shorter.",
       timeout: 'That took too long. Ask me again?',
       provider: 'Something broke. This model may be too heavy for this PC; try a smaller one or a lower num_ctx.',
