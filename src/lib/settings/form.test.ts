@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { AiSettings, Settings } from '../ipc/settings';
-import { AiForm } from './form.svelte';
+import type { AiSettings, PersonaSettings, Settings } from '../ipc/settings';
+import { AiForm, PersonaForm } from './form.svelte';
 
 const ai = (over: Partial<AiSettings> = {}): AiSettings => ({
   provider: 'ollama',
@@ -12,11 +12,10 @@ const ai = (over: Partial<AiSettings> = {}): AiSettings => ({
   temperature: 0.8,
   reply: { chat: { softSentences: 3, softChars: 300, numPredict: 200 }, detail: { softSentences: 0, softChars: 1200, numPredict: 600 } },
   timeoutSecs: 120,
-  userName: '',
   ...over,
 });
 
-const stored = (a: AiSettings): Settings => ({ version: 1, scale: 1, alwaysOnTop: true, position: null, ai: a, firstRunDone: true });
+const stored = (a: AiSettings, persona: PersonaSettings = { userName: '', notes: '' }): Settings => ({ version: 1, scale: 1, alwaysOnTop: true, position: null, ai: a, persona, firstRunDone: true });
 
 describe('AiForm', () => {
   it('tracks unsaved edits and reverts them', () => {
@@ -26,20 +25,20 @@ describe('AiForm', () => {
     expect(f.dirty).toBe(true);
     f.draft.numCtx = 8192;
     expect(f.dirty).toBe(false);
-    f.draft.userName = 'Sara';
+    f.draft.keepAlive = '1h';
     f.revert();
-    expect(f.draft.userName).toBe('');
+    expect(f.draft.keepAlive).toBe('30m');
     expect(f.dirty).toBe(false);
   });
 
   it('saves and takes over what Rust actually stored (sanitized)', async () => {
-    const save = vi.fn(async (a: AiSettings) => stored({ ...a, userName: a.userName.trim(), baseUrl: 'http://localhost:11434' }));
+    const save = vi.fn(async (a: AiSettings) => stored({ ...a, numCtx: Math.max(a.numCtx, 2048), baseUrl: 'http://localhost:11434' }));
     const f = new AiForm(ai(), save);
-    f.draft.userName = '  Sara ';
+    f.draft.numCtx = 100;
     f.draft.baseUrl = 'localhost:11434';
     expect(await f.save()).toBe(true);
     expect(save).toHaveBeenCalledOnce();
-    expect(f.saved.userName).toBe('Sara');
+    expect(f.saved.numCtx).toBe(2048);
     expect(f.draft.baseUrl).toBe('http://localhost:11434');
     expect(f.dirty).toBe(false);
   });
@@ -69,11 +68,24 @@ describe('AiForm', () => {
     expect(f.draft.model).toBe('gemma4:e2b');
     expect(f.dirty).toBe(false);
 
-    f.draft.userName = 'Sa';
+    f.draft.keepAlive = '1h';
     f.external(ai({ model: 'gemma4:e4b' }));
-    expect(f.draft.userName).toBe('Sa');
+    expect(f.draft.keepAlive).toBe('1h');
     expect(f.draft.model).toBe('gemma4:e2b');
     expect(f.saved.model).toBe('gemma4:e4b');
     expect(f.dirty).toBe(true);
+  });
+});
+
+describe('PersonaForm', () => {
+  it('saves the persona part and takes over the sanitized notes', async () => {
+    const save = vi.fn(async (p: PersonaSettings) => stored(ai(), { userName: p.userName.trim(), notes: p.notes.trim() }));
+    const f = new PersonaForm({ userName: '', notes: '' }, save);
+    f.draft.userName = ' Sara ';
+    f.draft.notes = 'Call me by my nickname.\n\n';
+    expect(f.dirty).toBe(true);
+    expect(await f.save()).toBe(true);
+    expect(f.saved).toEqual({ userName: 'Sara', notes: 'Call me by my nickname.' });
+    expect(f.dirty).toBe(false);
   });
 });

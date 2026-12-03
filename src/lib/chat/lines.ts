@@ -18,6 +18,8 @@ export function errorLine(t: Strings, kind: ErrorKind, message: string, model: s
     }
     case 'too_long':
       return t.err.tooLong;
+    case 'input_too_long':
+      return t.err.inputTooLong;
     case 'timeout':
       return t.err.timeout;
     case 'cancelled':

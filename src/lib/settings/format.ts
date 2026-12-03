@@ -1,5 +1,6 @@
 // Pure helpers for the settings window: numbers in Persian, option lists, model suggestions, download speed
 // and the personality-test verdict. No Svelte, no IPC: unit-tested in format.test.ts.
+import { stripTags } from '../chat/tags';
 import type { ErrorKind } from '../ipc/chat';
 import type { ModelInfo, ProbeSample, ProbeStart, PullPhase } from '../ipc/settings';
 
@@ -209,8 +210,33 @@ export interface Verdict {
  * What the personality test means for Aura. The first sample's first-token time includes loading the model
  * into memory, so only the second sample counts for "slow to start".
  */
+export interface ProbeStats {
+  /** Visible characters (tags stripped), rounded. */
+  avgChars: number;
+  softStops: number;
+  /** Replies that hit the token cap (cut mid-sentence). */
+  capped: number;
+  count: number;
+}
+
+/** Reply length statistics of a personality test: Aura should answer in 1–3 short sentences. */
+export function probeStats(samples: ProbeSample[]): ProbeStats {
+  const lengths = samples.map((s) => [...stripTags(s.reply).text.trim()].length);
+  const avg = lengths.length ? lengths.reduce((a, b) => a + b, 0) / lengths.length : 0;
+  return {
+    avgChars: Math.round(avg),
+    softStops: samples.filter((s) => s.end === 'soft_stop').length,
+    capped: samples.filter((s) => s.end === 'length').length,
+    count: samples.length,
+  };
+}
+
 export function probeVerdict(start: ProbeStart, samples: ProbeSample[]): Verdict {
   const issues: { level: VerdictLevel; text: string }[] = [];
+  const stats = probeStats(samples);
+  if (stats.count >= 2 && stats.softStops + stats.capped > stats.count / 2) {
+    issues.push({ level: 'warn', text: 'جواب‌هاش زیادی بلنده و Aura مجبور می‌شه قطعشون کنه؛ لحنش ممکنه بریده‌بریده به نظر بیاد.' });
+  }
   if (samples.some((s) => s.tag === 'missing')) {
     issues.push({ level: 'bad', text: 'تگ احساس رو رعایت نمی‌کنه؛ چهره Aura با حرف‌هاش عوض نمی‌شه.' });
   } else if (samples.some((s) => s.tag === 'loose')) {

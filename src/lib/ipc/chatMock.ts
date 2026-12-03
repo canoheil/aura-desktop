@@ -3,7 +3,9 @@
 //   /offline  → Ollama unreachable        /missing → model not installed
 //   /slow     → 9 s before the first word ("waking up")
 //   /cut      → stream ends without done   /think   → reasoning tokens first
-import type { AiStatus, ChatEvent, HistoryEntry } from './chat';
+// Mood and budget are simplified versions of the Rust ones (persona/mood.rs, chat.rs `budget`).
+import { estimateTokens, PER_MESSAGE_TOKENS } from '../chat/budget';
+import type { AiStatus, Budget, ChatEvent, HistoryEntry, HistoryView, Mood } from './chat';
 
 const FA = [
   '[[emo:neutral]] بد نیستم. تو چی، باز تا دیروقت بیدار موندی؟',
@@ -18,6 +20,8 @@ const EN = [
   '[[act:wave]] [[emo:happy]] Hey. Good to see you.',
 ];
 
+const MOODS: Record<string, Mood> = { smile: 'happy', happy: 'happy', smirk: 'happy', wink: 'happy', surprised: 'happy', shy: 'happy', sad: 'sad', annoyed: 'annoyed', sleepy: 'sleepy' };
+
 const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     const t = setTimeout(resolve, ms);
@@ -29,6 +33,8 @@ const sleep = (ms: number, signal: AbortSignal) =>
 
 class MockChat {
   private entries: HistoryEntry[] = [];
+  private windowStart = 0;
+  private lastMood: { mood: Mood; at: number } | null = null;
   private abort: AbortController | null = null;
   private offline = false;
   private n = 0;
@@ -38,6 +44,9 @@ class MockChat {
     const ctl = new AbortController();
     this.abort = ctl;
     const t = text.trim();
+    const b = this.budget();
+    const cost = b.turnOverhead + Math.ceil(estimateTokens(t) * b.ratio);
+    if (cost > b.inputMax) return emit({ type: 'error', kind: 'input_too_long', message: `message needs ~${cost} tokens, limit ${b.inputMax}` });
     this.entries.push({ id: `u${++this.n}`, role: 'user', text: t, ts: Date.now(), partial: false });
     void this.run(t, ctl, emit);
   }
@@ -69,6 +78,8 @@ class MockChat {
         if (t === '/cut' && i > full.length / 2) break;
       }
       this.entries.push({ id, role: 'assistant', text: reply, ts: Date.now(), partial: t === '/cut' });
+      const feeling = [...reply.matchAll(/\[\[emo:(\w+)\]\]/g)].map((m) => MOODS[m[1]]).filter(Boolean).pop();
+      if (feeling) this.lastMood = { mood: feeling, at: Date.now() };
       emit({ type: 'done', reason: t === '/cut' ? 'incomplete' : 'stop', usage: { prompt: 420, completion: 30 } });
     } catch {
       if (reply) this.entries.push({ id, role: 'assistant', text: reply, ts: Date.now(), partial: true });
@@ -81,13 +92,53 @@ class MockChat {
     this.abort = null;
   }
 
-  history(): HistoryEntry[] {
-    return [...this.entries];
+  history(): HistoryView {
+    return { entries: [...this.entries], windowStart: this.windowStart };
   }
 
   clear(): void {
     this.cancel();
     this.entries = [];
+    this.windowStart = 0;
+    this.lastMood = null;
+  }
+
+  freshStart(): void {
+    this.cancel();
+    this.windowStart = this.entries.length;
+  }
+
+  mood(): Mood {
+    if (this.lastMood && Date.now() - this.lastMood.at < 10 * 60_000) return this.lastMood.mood;
+    const h = new Date().getHours();
+    return h >= 1 && h < 6 ? 'sleepy' : 'neutral';
+  }
+
+  budget(draft: { numCtx?: number; persona?: { userName: string; notes: string } } = {}): Budget {
+    const numCtx = draft.numCtx ?? 8192;
+    const compact = numCtx < 8192;
+    const usable = Math.floor(numCtx * 0.9);
+    const persona = (compact ? 900 : 2100) + (draft.persona ? estimateTokens(draft.persona.notes + draft.persona.userName) : 0);
+    const reply = 200;
+    const history = this.entries.slice(this.windowStart).reduce((n, e) => n + estimateTokens(e.text) + PER_MESSAGE_TOKENS, 0);
+    const room = Math.max(0, usable - persona - reply);
+    return {
+      model: 'gemma4:e2b',
+      numCtx,
+      compact,
+      ratio: 1.12,
+      safety: numCtx - usable,
+      reply,
+      persona,
+      memory: 0,
+      tools: 0,
+      history,
+      room,
+      turnOverhead: 24,
+      inputMax: Math.floor(room / 2),
+      lastPrompt: this.entries.length ? persona + history : null,
+      lastCached: this.entries.length ? persona : null,
+    };
   }
 
   status(): AiStatus {

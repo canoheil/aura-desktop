@@ -1,11 +1,12 @@
 <script lang="ts">
   // "سرویس AI" tab: Ollama address and status, model (installed list, capabilities, download), generation
-  // settings, the user's name, and the personality test. Edits stay in the draft until "ذخیره".
+  // settings, where the context goes, and the personality test. Edits stay in the draft until "ذخیره".
   import { onMount } from 'svelte';
   import type { AiStatus } from '../../lib/ipc/chat';
   import { aiModelCaps, aiModels, aiStatusAt, onAiStatus, openExternal, toAiError, type ModelCaps, type ModelInfo } from '../../lib/ipc/settings';
   import type { AiForm } from '../../lib/settings/form.svelte';
   import { aiErrorText, ctxLabel, KEEP_ALIVE_OPTIONS, modelMeta, NUM_CTX_OPTIONS, withCurrent } from '../../lib/settings/format';
+  import BudgetChart from './BudgetChart.svelte';
   import ProbePanel from './ProbePanel.svelte';
   import PullBox from './PullBox.svelte';
 
@@ -213,17 +214,15 @@
 </section>
 
 <section class="card">
-  <h2>تو</h2>
-  <label class="field">
-    <span class="label">Aura تو رو چی صدا کنه؟</span>
-    <input class="input" bind:value={form.draft.userName} maxlength="40" dir="auto" placeholder="خالی بذاری، اسمی صدات نمی‌کنه" />
-  </label>
+  <h2>بودجه context</h2>
+  <p class="hint intro">هر پیام، دستورهای Aura و گفتگوی تا اینجا رو با هم می‌فرسته. وقتی گفتگو جا نشه، قدیمی‌ترین پیام‌ها از یادش می‌رن (توی تاریخچه می‌مونن).</p>
+  <BudgetChart numCtx={form.draft.numCtx} />
 </section>
 
 <section class="card">
   <h2>تست شخصیت</h2>
   <p class="hint intro">
-    یه پیام فارسی و یه پیام انگلیسی به مدل انتخاب‌شده می‌فرسته (بیرون از گفتگوی اصلی) و نشون می‌ده چقدر سریع جواب می‌ده و دستورهای Aura رو رعایت می‌کنه یا نه.
+    سه پیام کوتاه فارسی و انگلیسی به مدل انتخاب‌شده می‌فرسته (بیرون از گفتگوی اصلی) و نشون می‌ده چقدر سریع جواب می‌ده، جواب‌هاش چقدر کوتاهه و دستورهای Aura رو رعایت می‌کنه یا نه.
   </p>
   <ProbePanel before={saveBeforeTest} note={form.dirty ? `تغییرات اول ذخیره می‌شن` : ''} />
 </section>

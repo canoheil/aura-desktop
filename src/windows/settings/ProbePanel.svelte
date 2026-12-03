@@ -1,10 +1,10 @@
 <script lang="ts">
-  // "تست شخصیت": one Persian and one English message with the real prompt, outside the conversation. Shows
-  // each reply as it streams, then time to the first word, speed, tag compliance and a verdict.
+  // "تست شخصیت": a few Persian and English messages with the real prompt, outside the conversation. Shows
+  // each reply as it streams, then time to the first word, speed, tag compliance, reply length and a verdict.
   import { onDestroy } from 'svelte';
   import { stripTags } from '../../lib/chat/tags';
   import { aiTestCancel, aiTestModel, type ProbeEvent, type ProbeLang, type ProbeSample, type ProbeStart, type TagCheck } from '../../lib/ipc/settings';
-  import { aiErrorText, ctxLabel, faNum, probeVerdict, SLOW_TOKENS_PER_SEC } from '../../lib/settings/format';
+  import { aiErrorText, ctxLabel, faNum, probeStats, probeVerdict, SLOW_TOKENS_PER_SEC } from '../../lib/settings/format';
 
   let {
     before = undefined,
@@ -30,7 +30,9 @@
   let run = 0;
 
   const samples = $derived(live.map((l) => l.sample).filter((s): s is ProbeSample => s != null));
-  const verdict = $derived(start && !running && !error && samples.length === 2 ? probeVerdict(start, samples) : null);
+  const finished = $derived(start != null && !running && !error && samples.length > 0 && samples.length === live.length);
+  const verdict = $derived(finished && start ? probeVerdict(start, samples) : null);
+  const stats = $derived(finished ? probeStats(samples) : null);
 
   async function go(): Promise<void> {
     if (running) return;
@@ -113,7 +115,7 @@
     </div>
   {/if}
 
-  {#each live as l (l.lang)}
+  {#each live as l, i (i)}
     <div class="sample">
       <div class="prompt"><span class="who">تو</span><bdi dir="auto">{l.prompt}</bdi></div>
       <div class="reply">
@@ -133,6 +135,13 @@
     </div>
   {/each}
 
+  {#if stats}
+    <div class="metrics summary">
+      <span title="بدون تگ‌ها؛ Aura باید ۱ تا ۳ جمله کوتاه جواب بده">میانگین طول جواب: <b>{faNum(stats.avgChars)} حرف</b></span>
+      <span class:warn={stats.softStops > stats.count / 2}>توقف نرم: <b>{faNum(stats.softStops)} از {faNum(stats.count)}</b></span>
+      {#if stats.capped}<span class="warn">به سقف توکن خورد: <b>{faNum(stats.capped)}</b></span>{/if}
+    </div>
+  {/if}
   {#if verdict}
     <div class="verdict {verdict.level}">
       {#if verdict.level === 'good'}
@@ -227,6 +236,10 @@
   }
   .metrics .bad b {
     color: var(--bad);
+  }
+  .summary {
+    margin-top: 0;
+    padding: 0 4px;
   }
   .verdict {
     padding: 10px 14px;

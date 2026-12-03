@@ -5,12 +5,45 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { EVENTS, isTauri } from './index';
 import { mock } from './chatMock';
 
-export type ErrorKind = 'unreachable' | 'model_missing' | 'too_long' | 'timeout' | 'provider' | 'cancelled';
+export type ErrorKind = 'unreachable' | 'model_missing' | 'too_long' | 'input_too_long' | 'timeout' | 'provider' | 'cancelled';
 export type EndReason = 'stop' | 'length' | 'soft_stop' | 'incomplete';
 
 export interface Usage {
   prompt: number;
   completion: number;
+  /** Prompt tokens reused from Ollama's KV cache (missing on older Ollama). */
+  cached?: number;
+}
+
+/** Aura's short-term mood (src-tauri/src/persona/mood.rs): her recent replies' feeling, sleepy late at night. */
+export type Mood = 'neutral' | 'happy' | 'sad' | 'annoyed' | 'sleepy';
+
+/** Where the context goes (src-tauri/src/chat.rs `Budget`), in tokens already corrected by the model's ratio. */
+export interface Budget {
+  /** Configured model ('' = picked on the first message). */
+  model: string;
+  numCtx: number;
+  /** numCtx < 8192: compact prompt. */
+  compact: boolean;
+  /** Real / estimated tokens (1 until Ollama reported a prompt size for this model). */
+  ratio: number;
+  safety: number;
+  /** Reply share in chat mode. */
+  reply: number;
+  /** System prompt (core + extended + the user's notes). */
+  persona: number;
+  memory: number;
+  tools: number;
+  /** The part of the conversation that would be sent now. */
+  history: number;
+  /** What's left for history + the new message. */
+  room: number;
+  /** Time/mood line added to every message. */
+  turnOverhead: number;
+  /** Largest message (turn line included) that is still sent. */
+  inputMax: number;
+  lastPrompt: number | null;
+  lastCached: number | null;
 }
 
 export type ChatEvent =
@@ -28,6 +61,12 @@ export interface HistoryEntry {
   text: string;
   ts: number;
   partial: boolean;
+}
+
+export interface HistoryView {
+  entries: HistoryEntry[];
+  /** Entries before this index are no longer sent to the model ("fresh start", or trimmed to fit). */
+  windowStart: number;
 }
 
 export interface AiError {
@@ -56,9 +95,31 @@ export async function chatCancel(): Promise<void> {
   await invoke('chat_cancel');
 }
 
-export async function historyList(): Promise<HistoryEntry[]> {
+export async function historyList(): Promise<HistoryView> {
   if (!isTauri) return mock.history();
-  return (await invoke<{ entries: HistoryEntry[]; windowStart: number }>('history_list')).entries;
+  return invoke<HistoryView>('history_list');
+}
+
+/** "شروع تازه": the conversation stays in the panel but is no longer sent to the model. */
+export async function historyFreshStart(): Promise<void> {
+  if (!isTauri) return mock.freshStart();
+  await invoke('history_fresh_start');
+}
+
+/** The context budget for the saved settings, or for an unsaved `numCtx` / persona (settings window). */
+export async function chatBudget(draft: { numCtx?: number; persona?: { userName: string; notes: string } } = {}): Promise<Budget> {
+  if (!isTauri) return mock.budget(draft);
+  return invoke<Budget>('chat_budget', { numCtx: draft.numCtx ?? null, persona: draft.persona ?? null });
+}
+
+export async function moodGet(): Promise<Mood> {
+  if (!isTauri) return mock.mood();
+  return invoke<Mood>('mood_get');
+}
+
+/** Aura's mood changed (main window). */
+export async function onMood(cb: (m: Mood) => void): Promise<UnlistenFn> {
+  return isTauri ? listen<Mood>(EVENTS.mood, (e) => cb(e.payload)) : () => {};
 }
 
 export async function historyClear(): Promise<void> {

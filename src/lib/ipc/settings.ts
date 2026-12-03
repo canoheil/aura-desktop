@@ -24,8 +24,18 @@ export interface AiSettings {
   temperature: number;
   reply: { chat: ReplyLimits; detail: ReplyLimits };
   timeoutSecs: number;
-  userName: string;
 }
+
+/** Settings tab "شخصیت" (src-tauri/src/settings.rs `PersonaSettings`). The prompt itself is fixed. */
+export interface PersonaSettings {
+  /** What Aura calls the user ('' = no name). At most 40 characters. */
+  userName: string;
+  /** The user's own notes, appended to the end of Aura's instructions. At most 1000 characters. */
+  notes: string;
+}
+
+export const MAX_USER_NAME = 40;
+export const MAX_NOTES = 1000;
 
 export interface Settings {
   version: number;
@@ -33,12 +43,14 @@ export interface Settings {
   alwaysOnTop: boolean;
   position: { x: number; y: number } | null;
   ai: AiSettings;
+  persona: PersonaSettings;
   firstRunDone: boolean;
 }
 
 /** What the settings window may change. */
 export interface SettingsPatch {
   ai?: AiSettings;
+  persona?: PersonaSettings;
   firstRunDone?: boolean;
 }
 

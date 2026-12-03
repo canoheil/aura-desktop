@@ -1,17 +1,19 @@
 <script lang="ts">
   // Settings window root: the first-run setup until it's finished or skipped, then the tabbed settings.
-  // Only "سرویس AI" and "درباره" exist so far; the other tabs are listed for the road ahead (docs/PLAN.md).
+  // "سرویس AI", "شخصیت" and "درباره" exist so far; the other tabs are listed for the road ahead (docs/PLAN.md).
+  // Each tab keeps its own draft; the save bar belongs to the tab on screen.
   import { onMount } from 'svelte';
   import { frontendReady } from '../../lib/ipc';
   import { closeThisWindow, onSettingsChanged, settingsGet, type Settings } from '../../lib/ipc/settings';
-  import { AiForm } from '../../lib/settings/form.svelte';
+  import { AiForm, PersonaForm } from '../../lib/settings/form.svelte';
   import AiTab from './AiTab.svelte';
+  import PersonaTab from './PersonaTab.svelte';
   import Setup from './Setup.svelte';
 
   type Tab = 'ai' | 'persona' | 'behavior' | 'look' | 'tools' | 'memory' | 'about';
   const TABS: { id: Tab; label: string; icon: string; ready: boolean }[] = [
     { id: 'ai', label: 'سرویس AI', icon: '✦', ready: true },
-    { id: 'persona', label: 'شخصیت', icon: '♡', ready: false },
+    { id: 'persona', label: 'شخصیت', icon: '♡', ready: true },
     { id: 'behavior', label: 'رفتار', icon: '◔', ready: false },
     { id: 'look', label: 'ظاهر', icon: '◐', ready: false },
     { id: 'tools', label: 'ابزارها', icon: '⚒', ready: false },
@@ -20,11 +22,15 @@
   ];
 
   let form = $state<AiForm | null>(null);
+  let personaForm = $state<PersonaForm | null>(null);
   let mode = $state<'setup' | 'settings'>('settings');
   let tab = $state<Tab>('ai');
   let loadError = $state<string | null>(null);
   let toast = $state<string | null>(null);
   let toastTimer = 0;
+
+  /** The form whose changes the save bar shows. */
+  const active = $derived(tab === 'persona' ? personaForm : tab === 'ai' ? form : null);
 
   function showToast(text: string): void {
     toast = text;
@@ -38,8 +44,12 @@
       try {
         const s: Settings = await settingsGet();
         form = new AiForm(s.ai);
+        personaForm = new PersonaForm(s.persona);
         mode = s.firstRunDone ? 'settings' : 'setup';
-        unlisten = await onSettingsChanged((next) => form?.external(next.ai));
+        unlisten = await onSettingsChanged((next) => {
+          form?.external(next.ai);
+          personaForm?.external(next.persona);
+        });
       } catch (e) {
         loadError = String(e);
       }
@@ -58,11 +68,11 @@
   }
 
   async function save(): Promise<void> {
-    if (form && (await form.save())) showToast('ذخیره شد');
+    if (active && (await active.save())) showToast('ذخیره شد');
   }
 
   function onKey(e: KeyboardEvent): void {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && form?.dirty) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && active?.dirty) {
       e.preventDefault();
       void save();
     }
@@ -100,25 +110,27 @@
       <div class="scroll">
         {#if tab === 'ai'}
           <AiTab {form} />
+        {:else if tab === 'persona' && personaForm}
+          <PersonaTab form={personaForm} />
         {:else if tab === 'about'}
           <section class="card about">
             <h2>Aura Desktop</h2>
             <p>همدم انیمه‌ای که روی دسکتاپ ویندوزت زندگی می‌کنه. همه‌چیز لوکال اجرا می‌شه: مدل روی Ollama خودت، تنظیمات و گفتگو روی همین سیستم.</p>
-            <p class="hint">نسخه <span class="ltr">0.1.0</span> · فاز ۲ (چت با Ollama)</p>
+            <p class="hint">نسخه <span class="ltr">0.1.0</span> · فاز ۳ (شخصیت و احساسات)</p>
             <p class="hint">میانبر چت: <span class="ltr kbd">Ctrl+Alt+A</span> · یا روی Aura کلیک کن.</p>
           </section>
         {/if}
       </div>
 
-      {#if form.dirty || form.error}
+      {#if active && (active.dirty || active.error)}
         <div class="savebar" role="region" aria-label="ذخیره تغییرات">
-          {#if form.error}
-            <span class="error-text grow">ذخیره نشد: {form.error}</span>
+          {#if active.error}
+            <span class="error-text grow">ذخیره نشد: {active.error}</span>
           {:else}
             <span class="grow">تغییرات ذخیره نشده</span>
           {/if}
-          <button type="button" class="btn ghost" onclick={() => form?.revert()} disabled={form.saving}>برگردون</button>
-          <button type="button" class="btn primary" onclick={save} disabled={form.saving || !form.dirty}>{form.saving ? 'ذخیره…' : 'ذخیره'}</button>
+          <button type="button" class="btn ghost" onclick={() => active?.revert()} disabled={active.saving}>برگردون</button>
+          <button type="button" class="btn primary" onclick={save} disabled={active.saving || !active.dirty}>{active.saving ? 'ذخیره…' : 'ذخیره'}</button>
         </div>
       {/if}
     </div>

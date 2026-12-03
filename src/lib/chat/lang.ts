@@ -33,6 +33,13 @@ export interface Strings {
   historyEmpty: string;
   clear: string;
   clearConfirm: string;
+  /** "Fresh start" button and its tooltip. */
+  freshStart: string;
+  freshStartHint: string;
+  /** Divider in the history: older messages are no longer sent to the model. */
+  windowDivider: string;
+  /** Under the input box when the message is longer than the model can take. */
+  inputTooLong: string;
   you: string;
   aura: string;
   partial: string;
@@ -47,6 +54,7 @@ export interface Strings {
     modelMissing: (model: string) => string;
     noModels: string;
     tooLong: string;
+    inputTooLong: string;
     timeout: string;
     provider: string;
     incomplete: string;
@@ -65,6 +73,10 @@ export const STRINGS: Record<Lang, Strings> = {
     historyEmpty: 'هنوز حرفی نزدیم.',
     clear: 'پاک کردن',
     clearConfirm: 'مطمئنی؟',
+    freshStart: 'شروع تازه',
+    freshStartHint: 'گفتگو اینجا می‌مونه، ولی Aura از این به بعد از صفر شروع می‌کنه',
+    windowDivider: 'از اینجا به بعد یادمه',
+    inputTooLong: 'این پیام برای حافظه این مدل زیادی بلنده؛ کوتاه‌ترش کن.',
     you: 'تو',
     aura: 'Aura',
     partial: 'نصفه',
@@ -77,6 +89,7 @@ export const STRINGS: Record<Lang, Strings> = {
       modelMissing: (m) => `مدل ${m || 'انتخاب‌شده'} نصب نیست. از تنظیمات دانلودش کن یا یکی دیگه انتخاب کن.`,
       noModels: 'هیچ مدلی نصب نیست. از تنظیمات یکی دانلود کن.',
       tooLong: 'این یکی برام زیادی طولانیه. کوتاه‌ترش کن.',
+      inputTooLong: 'این همه رو یه‌جا نمی‌تونم بخونم. کوتاه‌ترش کن یا تیکه‌تیکه بفرست.',
       timeout: 'خیلی طول کشید… یه بار دیگه بپرس.',
       provider: 'یه چیزی خراب شد. شاید این مدل برای این سیستم سنگینه؛ یه مدل کوچیک‌تر یا num_ctx کمتر رو امتحان کن.',
       incomplete: 'حرفم نصفه موند…',
@@ -93,6 +106,10 @@ export const STRINGS: Record<Lang, Strings> = {
     historyEmpty: "We haven't talked yet.",
     clear: 'Clear',
     clearConfirm: 'Sure?',
+    freshStart: 'Fresh start',
+    freshStartHint: 'The conversation stays here, but Aura starts over from now on',
+    windowDivider: 'I remember from here on',
+    inputTooLong: "Too long for this model's memory; shorten it.",
     you: 'You',
     aura: 'Aura',
     partial: 'cut off',
@@ -105,6 +122,7 @@ export const STRINGS: Record<Lang, Strings> = {
       modelMissing: (m) => `The model ${m || ''} isn't installed. Download it or pick another one in Settings.`.replace('  ', ' '),
       noModels: 'No model is installed. Download one in Settings.',
       tooLong: "That's too long for me. Try something shorter.",
+      inputTooLong: "That's too much to read in one go. Shorten it or send it in parts.",
       timeout: 'That took too long. Ask me again?',
       provider: 'Something broke. This model may be too heavy for this PC; try a smaller one or a lower num_ctx.',
       incomplete: 'I lost my train of thought…',

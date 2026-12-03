@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ModelInfo, ProbeSample, ProbeStart } from '../ipc/settings';
-import { ctxLabel, formatBytes, formatBytesLatin, formatEta, modelMeta, percent, probeVerdict, RateMeter, sameValue, suggestModel, withCurrent, NUM_CTX_OPTIONS } from './format';
+import { ctxLabel, formatBytes, formatBytesLatin, formatEta, modelMeta, percent, probeStats, probeVerdict, RateMeter, sameValue, suggestModel, withCurrent, NUM_CTX_OPTIONS } from './format';
 
 const GB = 1024 ** 3;
 
@@ -104,6 +104,19 @@ describe('probeVerdict', () => {
     tag: 'exact',
     thought: false,
     ...over,
+  });
+
+  it('counts reply length and soft stops', () => {
+    const s = probeStats([sample({ reply: '[[emo:smile]] سلام!' }), sample({ reply: 'One. Two. Three.', end: 'soft_stop' }), sample({ reply: 'abcd', end: 'length' })]);
+    expect(s).toEqual({ avgChars: Math.round((5 + 16 + 4) / 3), softStops: 1, capped: 1, count: 3 });
+    expect(probeStats([])).toEqual({ avgChars: 0, softStops: 0, capped: 0, count: 0 });
+  });
+
+  it('warns when most replies had to be cut', () => {
+    const v = probeVerdict(start, [sample({ end: 'soft_stop' }), sample({ lang: 'en', end: 'soft_stop' }), sample()]);
+    expect(v.level).toBe('warn');
+    expect(v.issues[0]).toMatch(/بلنده/);
+    expect(probeVerdict(start, [sample({ end: 'soft_stop' }), sample(), sample()]).level).toBe('good');
   });
 
   it('a good model has no issues', () => {

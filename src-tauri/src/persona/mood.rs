@@ -74,7 +74,7 @@ pub struct MoodTracker {
 impl MoodTracker {
     /// After a reply: its last mood-bearing emotion (the feeling she ended on) becomes the mood.
     pub fn observe_reply(&mut self, reply: &str, ts_ms: i64) {
-        if let Some(mood) = emotions_in(reply).iter().rev().find_map(|e| mood_of_emotion(e)) {
+        if let Some(mood) = emotions_in(reply).iter().rev().find_map(|e| mood_of_emotion(e.as_str())) {
             self.last = Some((mood, ts_ms));
         }
     }

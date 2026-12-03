@@ -7,9 +7,29 @@
 //   [[emo:x]] / [[act:wave]] → one-shot animation + halo color (emotionMap.ts)
 //   reply revealed           → rest; the bubble stays for a reading time, then fades
 //   error                    → error animation + an in-character line; unreachable → offline halo
+//
+// At rest the halo shows Aura's mood (Rust `persona::MoodTracker`, pushed as `aura://mood`): the feeling of
+// her recent replies for ~10 minutes, sleepy late at night. A reply's own feeling shows first, for a moment.
 import type { BaseState } from '../character/Director';
 import type { HaloState } from '../character/halo';
-import { aiStatus, chatCancel, chatSend, historyClear, historyList, type AiStatus, type ChatEvent, type EndReason, type ErrorKind, type HistoryEntry } from '../ipc/chat';
+import {
+  aiStatus,
+  chatBudget,
+  chatCancel,
+  chatSend,
+  historyClear,
+  historyFreshStart,
+  historyList,
+  moodGet,
+  type AiStatus,
+  type Budget,
+  type ChatEvent,
+  type EndReason,
+  type ErrorKind,
+  type HistoryEntry,
+  type Mood,
+} from '../ipc/chat';
+import { inputFill } from './budget';
 import { settingsOpen } from '../ipc/settings';
 import { emotionReaction, type EmotionAction, type EmotionReaction } from './emotionMap';
 import { detectLang, STRINGS, systemLang, type Lang, type Strings } from './lang';
@@ -39,6 +59,19 @@ export interface Bubble {
 }
 
 export const MAX_INPUT = 2000;
+
+/** The halo at rest for a mood (there is no "sad" halo: sadness shows in the animation only). */
+export function restingHalo(mood: Mood): HaloState {
+  switch (mood) {
+    case 'happy':
+    case 'annoyed':
+    case 'sleepy':
+      return mood;
+    default:
+      return 'calm';
+  }
+}
+
 const LISTEN_IDLE_MS = 1800;
 const WAKING_MS = 8000;
 const STATUS_POLL_MS = 30_000;
@@ -51,6 +84,11 @@ export class ChatController {
   phase = $state<Phase>('idle');
   bubble = $state<Bubble | null>(null);
   history = $state<HistoryEntry[]>([]);
+  /** History entries before this index are no longer sent to the model. */
+  windowStart = $state(0);
+  mood = $state<Mood>('neutral');
+  /** Context budget of the saved settings (long-message guard); null until loaded. */
+  budget = $state<Budget | null>(null);
   lang = $state<Lang>(systemLang());
   /** null = not checked yet. */
   online = $state<boolean | null>(null);
@@ -58,6 +96,9 @@ export class ChatController {
   /** Bumped to ask the input box to take focus. */
   focusRequest = $state(0);
   readonly t: Strings = $derived(STRINGS[this.lang]);
+  /** Draft size relative to what the model can take (> 1 = too long to send). */
+  readonly inputFill: number = $derived(inputFill(this.draft, this.budget));
+  readonly inputTooLong: boolean = $derived(this.inputFill > 1);
 
   /** Set by the bubble component: is the pointer over it? (keeps it from fading while being read) */
   isBubbleHovered: () => boolean = () => false;
@@ -66,6 +107,10 @@ export class ChatController {
   private tags = new TagStream();
   private writer = new Typewriter();
   private streamDone = false;
+  /** Text of the running turn (put back in the box if Rust refuses it as too long). */
+  private sentText = '';
+  /** A reply's own feeling is still showing on the halo (the mood takes over after MOOD_HOLD_MS). */
+  private holding = false;
   private endReason: EndReason | null = null;
   private reaction: EmotionReaction | null = null;
   private raf = 0;
@@ -77,6 +122,8 @@ export class ChatController {
 
   start(): () => void {
     void this.checkStatus();
+    void this.refreshMood();
+    void this.refreshBudget();
     this.timers.poll = window.setInterval(() => void this.checkStatus(), STATUS_POLL_MS);
     return () => this.dispose();
   }
@@ -96,6 +143,7 @@ export class ChatController {
     this.inputOpen = true;
     this.focusRequest++;
     if (this.online === false) void this.checkStatus();
+    void this.refreshBudget(); // settings may have changed since
   }
 
   closeInput(): void {
@@ -137,8 +185,9 @@ export class ChatController {
 
   send(): void {
     const text = this.draft.trim().slice(0, MAX_INPUT);
-    if (!text) return;
+    if (!text || this.inputTooLong) return;
     this.draft = '';
+    this.sentText = text;
     this.lang = detectLang(text) ?? this.lang;
     clearTimeout(this.timers.listen);
     if (this.phase !== 'idle') this.writer.finishNow(); // the running reply is replaced (Rust cancels it)
@@ -151,6 +200,7 @@ export class ChatController {
     this.reaction = null;
     clearTimeout(this.timers.hide);
     clearTimeout(this.timers.mood);
+    this.holding = false;
     this.bubble = null;
     this.phase = 'waiting';
     this.hooks.setBase('thinking');
@@ -191,6 +241,8 @@ export class ChatController {
         if (this.phase === 'waiting') this.beginTalking(); // empty reply: still close the turn cleanly
         this.runLoop();
         void this.refreshHistory();
+        void this.refreshMood();
+        void this.refreshBudget();
         break;
       case 'error':
         this.onError(e.kind, e.message);
@@ -256,6 +308,10 @@ export class ChatController {
       return;
     }
     console.warn(`[aura] chat error (${kind}): ${message}`);
+    if (kind === 'input_too_long') {
+      if (!this.draft.trim()) this.draft = this.sentText; // not stored by Rust: give the text back
+      void this.refreshBudget();
+    }
     this.hooks.error();
     const line = errorLine(this.t, kind, message, this.model);
     const settings = kind === 'unreachable' || kind === 'model_missing';
@@ -265,23 +321,56 @@ export class ChatController {
     void this.refreshHistory();
   }
 
-  private endTurn(mood: HaloState): void {
+  /** `feeling`: the halo of the reply's own emotion, shown for a moment before the mood takes over. */
+  private endTurn(feeling: HaloState): void {
     cancelAnimationFrame(this.raf);
     this.raf = 0;
     this.phase = 'idle';
     this.streamDone = true;
     this.hooks.setBase(this.draft.trim() ? 'listening' : 'idle');
-    this.applyHalo(mood);
-    if (mood !== 'calm') {
-      clearTimeout(this.timers.mood);
-      this.timers.mood = window.setTimeout(() => this.phase === 'idle' && this.applyHalo('calm'), MOOD_HOLD_MS);
-    }
+    this.hold(feeling);
     this.scheduleHide(readingTimeMs(this.bubble?.text.length ?? 0));
   }
 
-  /** Resting halo: offline wins while Ollama is unreachable. */
-  private applyHalo(mood: HaloState): void {
-    this.hooks.setHalo(this.online === false ? 'offline' : mood);
+  /** Shows `halo` for MOOD_HOLD_MS (if it differs from the resting one), then the mood again. */
+  private hold(halo: HaloState): void {
+    clearTimeout(this.timers.mood);
+    this.holding = false;
+    this.applyHalo(halo);
+    if (halo === 'calm' || halo === restingHalo(this.mood)) return;
+    this.holding = true;
+    this.timers.mood = window.setTimeout(() => {
+      this.holding = false;
+      if (this.phase === 'idle') this.applyHalo(restingHalo(this.mood));
+    }, MOOD_HOLD_MS);
+  }
+
+  /** Halo at rest: offline wins while Ollama is unreachable; plain "calm" means the mood's color. */
+  private applyHalo(halo: HaloState): void {
+    this.hooks.setHalo(this.online === false ? 'offline' : halo === 'calm' ? restingHalo(this.mood) : halo);
+  }
+
+  /** The mood changed (`aura://mood` or after a reply). Shows at once unless a turn or a feeling is on. */
+  setMood(mood: Mood): void {
+    if (mood === this.mood) return;
+    this.mood = mood;
+    if (this.phase === 'idle' && !this.holding) this.applyHalo('calm');
+  }
+
+  async refreshMood(): Promise<void> {
+    try {
+      this.setMood(await moodGet());
+    } catch (e) {
+      console.warn('[aura] mood_get failed', e);
+    }
+  }
+
+  async refreshBudget(): Promise<void> {
+    try {
+      this.budget = await chatBudget();
+    } catch (e) {
+      console.warn('[aura] chat_budget failed', e);
+    }
   }
 
   private scheduleHide(ms: number): void {
@@ -298,9 +387,7 @@ export class ChatController {
   firstHello(): void {
     if (this.phase !== 'idle') return;
     this.hooks.greet();
-    this.applyHalo('happy');
-    clearTimeout(this.timers.mood);
-    this.timers.mood = window.setTimeout(() => this.phase === 'idle' && this.applyHalo('calm'), MOOD_HOLD_MS);
+    this.hold('happy');
     this.bubble = { text: this.t.firstHello, typing: false, note: null, error: false };
     this.scheduleHide(readingTimeMs(this.bubble.text.length) + 4000);
     void this.checkStatus();
@@ -324,7 +411,9 @@ export class ChatController {
 
   async refreshHistory(): Promise<void> {
     try {
-      this.history = await historyList();
+      const view = await historyList();
+      this.history = view.entries;
+      this.windowStart = view.windowStart;
     } catch (e) {
       console.warn('[aura] history_list failed', e);
     }
@@ -337,6 +426,22 @@ export class ChatController {
     this.bubble = null;
     if (this.phase !== 'idle') this.endTurn('calm');
     this.history = [];
+    this.windowStart = 0;
+    void this.refreshMood();
+    void this.refreshBudget();
+  }
+
+  /** "شروع تازه": keep the conversation on screen, but Aura starts over (nothing older is sent). */
+  async freshStart(): Promise<void> {
+    await historyFreshStart();
+    this.turn++; // a running reply is cancelled by Rust; ignore its events
+    this.writer.finishNow();
+    if (this.phase !== 'idle') {
+      this.bubble = null;
+      this.endTurn('calm');
+    }
+    await this.refreshHistory();
+    void this.refreshBudget();
   }
 
   async checkStatus(): Promise<void> {
@@ -352,6 +457,11 @@ export class ChatController {
     const was = this.online;
     this.online = s.reachable;
     if (s.model) this.model = s.model;
-    if (was !== this.online && this.phase === 'idle') this.applyHalo('calm');
+    if (was === this.online || this.phase !== 'idle') return;
+    if (!this.online) {
+      clearTimeout(this.timers.mood); // offline wins over a reply's feeling
+      this.holding = false;
+    }
+    if (!this.holding) this.applyHalo('calm');
   }
 }

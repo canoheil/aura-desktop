@@ -15,6 +15,7 @@ export const EVENTS = {
   settingsChanged: 'aura://settings-changed',
   aiStatus: 'aura://ai-status',
   firstHello: 'aura://first-hello',
+  mood: 'aura://mood',
 } as const;
 
 export interface AppState {

@@ -1101,12 +1101,12 @@ mod tests {
         assert_eq!(before.input_max, before.room / 2);
 
         let mut fake = Fake::new(vec![Script::Reply(vec!["[[emo:smile]] Hi."], EndReason::Stop)]);
-        fake.usage = Usage { prompt: 2000, completion: 5, cached: Some(0) };
+        fake.usage = Usage { prompt: 6000, completion: 5, cached: Some(0) };
         turn(&svc, &fake, &cfg(), "hello").await;
         let after = svc.budget(&cfg(), &persona, clock().local);
         assert!(after.ratio > 1.5, "the estimate was low: {}", after.ratio);
         assert!(after.persona > before.persona && after.history > 0);
-        assert_eq!((after.last_prompt, after.last_cached), (Some(2000), Some(0)));
+        assert_eq!((after.last_prompt, after.last_cached), (Some(6000), Some(0)));
         // another model has its own (unknown) ratio
         let other = AiSettings { model: "qwen3:4b".into(), ..cfg() };
         assert_eq!(svc.budget(&other, &persona, clock().local).ratio, 1.0);

@@ -6,7 +6,7 @@
   import { ChatController } from './lib/chat/chat.svelte';
   import type { SpriteRenderer } from './lib/character/SpriteRenderer';
   import { frontendReady, getAppState, isTauri, onScale, onVisibility } from './lib/ipc';
-  import { onOpenChat } from './lib/ipc/chat';
+  import { onMood, onOpenChat } from './lib/ipc/chat';
   import { onAiStatus, onFirstHello } from './lib/ipc/settings';
 
   // Debug panel: always in a plain browser; in Tauri only when started with AURA_DEBUG=1 (or ?debug).
@@ -31,6 +31,7 @@
       unlisteners.push(await onOpenChat(() => chat?.openInput()));
       unlisteners.push(await onAiStatus((st) => chat?.applyStatus(st)));
       unlisteners.push(await onFirstHello(() => chat?.firstHello()));
+      unlisteners.push(await onMood((m) => chat?.setMood(m)));
     })();
     const onBlur = () => chat?.blurred();
     window.addEventListener('blur', onBlur);

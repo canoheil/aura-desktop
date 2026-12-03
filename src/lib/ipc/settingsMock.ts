@@ -4,6 +4,7 @@
 //   empty    → no model installed yet          slow    → slow model (personality test)
 import type { AiStatus } from './chat';
 import type { AiSettings, ModelCaps, ModelInfo, ProbeEvent, PullEvent, Settings, SettingsPatch } from './settings';
+import { MAX_NOTES, MAX_USER_NAME } from './settings';
 
 const flags = new Set(
   (typeof location === 'undefined' ? '' : (new URLSearchParams(location.search).get('mock') ?? ''))
@@ -24,7 +25,6 @@ const DEFAULT_AI: AiSettings = {
   temperature: 0.8,
   reply: { chat: { softSentences: 3, softChars: 300, numPredict: 200 }, detail: { softSentences: 0, softChars: 1200, numPredict: 600 } },
   timeoutSecs: 120,
-  userName: '',
 };
 
 const CAPS: Record<string, ModelCaps> = {
@@ -57,6 +57,7 @@ class SettingsMock {
     alwaysOnTop: true,
     position: null,
     ai: { ...DEFAULT_AI, model: flags.has('setup') || flags.has('empty') ? '' : 'gemma4:e2b' },
+    persona: { userName: '', notes: '' },
     firstRunDone: !flags.has('setup'),
   };
   private installed: ModelInfo[] = flags.has('empty')
@@ -76,7 +77,11 @@ class SettingsMock {
 
   async set(patch: SettingsPatch): Promise<Settings> {
     await sleep(120);
-    if (patch.ai) this.settings.ai = { ...structuredClone(patch.ai), baseUrl: normalize(patch.ai.baseUrl), userName: patch.ai.userName.trim() };
+    if (patch.ai) this.settings.ai = { ...structuredClone(patch.ai), baseUrl: normalize(patch.ai.baseUrl) };
+    if (patch.persona) {
+      const notes = patch.persona.notes.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      this.settings.persona = { userName: patch.persona.userName.trim().slice(0, MAX_USER_NAME), notes: [...notes].slice(0, MAX_NOTES).join('').trimEnd() };
+    }
     if (patch.firstRunDone !== undefined) this.settings.firstRunDone = patch.firstRunDone;
     return structuredClone(this.settings);
   }
@@ -168,6 +173,13 @@ class SettingsMock {
             words: model.startsWith('gemma3') ? ['Not ', 'much. ', 'Just ', 'here ', 'with ', 'you.'] : ['[[emo:smirk]] ', 'Waiting ', 'for ', 'you, ', 'obviously. ', 'Rough ', 'day?'],
             tag: model.startsWith('gemma3') ? ('missing' as const) : ('exact' as const),
           },
+          {
+            lang: 'fa' as const,
+            prompt: 'به نظرت برای یادگیری برنامه‌نویسی از کجا شروع کنم؟',
+            words: ['[[emo:thinking]] ', 'با ', 'پایتون. ', 'ساده‌ست ', 'و ', 'زود ', 'نتیجه ', 'می‌بینی. ', 'یه ', 'پروژه ', 'کوچیک ', 'هم ', 'از ', 'همین ', 'هفته ', 'شروع ', 'کن.'],
+            tag: 'exact' as const,
+            end: 'soft_stop' as const,
+          },
         ];
         for (const s of samples) {
           emit({ type: 'sample_start', lang: s.lang, prompt: s.prompt });
@@ -190,7 +202,7 @@ class SettingsMock {
               totalMs,
               tokens,
               tokensPerSec: ((tokens - 1) * 1000) / (per * s.words.length),
-              end: 'stop',
+              end: ('end' in s && s.end) || 'stop',
               tag: s.tag,
               thought: false,
             },

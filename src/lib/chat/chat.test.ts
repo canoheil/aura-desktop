@@ -1,10 +1,12 @@
 // The chat controller's turn flow against a scripted backend: what Aura does and what the bubble shows.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChatEvent } from '../ipc/chat';
+import type { Budget, ChatEvent, Mood } from '../ipc/chat';
 
 const backend = vi.hoisted(() => ({
   sends: [] as { text: string; emit: (e: ChatEvent) => void }[],
   reachable: true,
+  mood: 'neutral' as Mood,
+  budget: null as Budget | null,
 }));
 
 vi.mock('../ipc/chat', () => ({
@@ -12,8 +14,11 @@ vi.mock('../ipc/chat', () => ({
     backend.sends.push({ text, emit });
   }),
   chatCancel: vi.fn(async () => {}),
-  historyList: vi.fn(async () => []),
+  historyList: vi.fn(async () => ({ entries: [], windowStart: 0 })),
   historyClear: vi.fn(async () => {}),
+  historyFreshStart: vi.fn(async () => {}),
+  chatBudget: vi.fn(async () => backend.budget),
+  moodGet: vi.fn(async () => backend.mood),
   aiStatus: vi.fn(async () => ({ reachable: backend.reachable, version: '0.40.19', baseUrl: 'http://127.0.0.1:11434', model: '', error: null })),
 }));
 
@@ -53,6 +58,8 @@ beforeEach(() => {
   vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
   backend.sends.length = 0;
   backend.reachable = true;
+  backend.mood = 'neutral';
+  backend.budget = null;
   calls = [];
   chat = make();
 });
@@ -242,5 +249,58 @@ describe('ChatController', () => {
     expect(chat.online).toBe(true);
     expect(chat.model).toBe('gemma4:e4b');
     expect(calls.at(-1)).toBe('halo:calm');
+  });
+
+  it('rests in the color of her mood, after showing a reply\'s own feeling for a moment', async () => {
+    chat.setMood('sleepy');
+    expect(calls.at(-1)).toBe('halo:sleepy');
+    chat.setMood('sad'); // no sad halo: calm
+    expect(calls.at(-1)).toBe('halo:calm');
+
+    let emit = send('again??');
+    emit({ type: 'delta', text: '[[emo:annoyed]] Again.' });
+    backend.mood = 'annoyed'; // what Rust's tracker says after this reply
+    emit({ type: 'done', reason: 'stop', usage: null });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(calls.at(-1)).toBe('halo:annoyed');
+    expect(chat.mood).toBe('annoyed');
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(calls.at(-1)).toBe('halo:annoyed'); // the mood stays after the moment
+
+    emit = send('hmm, let me think');
+    emit({ type: 'delta', text: '[[emo:thinking]] Hm. Maybe.' });
+    emit({ type: 'done', reason: 'stop', usage: null });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(calls.at(-1)).toBe('halo:thinking'); // the reply's own feeling first
+    chat.setMood('happy'); // a mood event meanwhile waits for it
+    expect(calls.at(-1)).toBe('halo:thinking');
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(calls.at(-1)).toBe('halo:happy');
+  });
+
+  it('does not send a message the model cannot take, and gets refused ones back', async () => {
+    backend.budget = { model: '', numCtx: 2048, compact: true, ratio: 1, safety: 205, reply: 200, persona: 900, memory: 0, tools: 0, history: 0, room: 743, turnOverhead: 20, inputMax: 100, lastPrompt: null, lastCached: null };
+    await chat.refreshBudget();
+    chat.draft = 'a'.repeat(400);
+    expect(chat.inputTooLong).toBe(true);
+    chat.send();
+    expect(backend.sends).toHaveLength(0);
+    expect(chat.draft).toHaveLength(400);
+
+    chat.draft = 'short one';
+    expect(chat.inputTooLong).toBe(false);
+    const emit = send('short one');
+    expect(chat.draft).toBe('');
+    emit({ type: 'error', kind: 'input_too_long', message: 'message needs ~120 tokens, limit 100' });
+    expect(chat.draft).toBe('short one');
+    expect(chat.bubble?.text).toBe(STRINGS.en.err.inputTooLong);
+  });
+
+  it('a fresh start keeps the history on screen and marks where Aura starts over', async () => {
+    const { historyList } = await import('../ipc/chat');
+    vi.mocked(historyList).mockResolvedValueOnce({ entries: [{ id: 'u1', role: 'user', text: 'hi', ts: 1, partial: false }, { id: 'a1', role: 'assistant', text: 'Hey.', ts: 2, partial: false }], windowStart: 2 });
+    await chat.freshStart();
+    expect(chat.history).toHaveLength(2);
+    expect(chat.windowStart).toBe(2);
   });
 });

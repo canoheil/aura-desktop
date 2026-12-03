@@ -1,6 +1,7 @@
 <script lang="ts">
   // Conversation history (this session; persistent memory comes in phase 4). Each message picks its own
-  // direction (dir=auto), so Persian and English mix correctly.
+  // direction (dir=auto), so Persian and English mix correctly. Messages above the divider are no longer
+  // sent to the model ("شروع تازه", or trimmed to fit the context) and are shown dimmed.
   import type { ChatController } from './chat.svelte';
   import { stripTags } from './tags';
 
@@ -11,6 +12,8 @@
 
   const time = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const live = $derived(chat.phase !== 'idle' && chat.bubble?.text ? chat.bubble.text : null);
+  /** Something is still in the model's context that a fresh start would drop. */
+  const canFreshStart = $derived(chat.windowStart < chat.history.length);
 
   $effect(() => {
     void chat.history.length;
@@ -44,6 +47,9 @@
     <span class="status" class:offline={chat.online === false} title={chat.online === false ? chat.t.offline : chat.model}>
       <i aria-hidden="true"></i>{chat.online === false ? chat.t.offline : chat.model || 'Ollama'}
     </span>
+    <button type="button" class="text-btn" title={chat.t.freshStartHint} disabled={!canFreshStart} onclick={() => void chat.freshStart()}>
+      {chat.t.freshStart}
+    </button>
     <button type="button" class="text-btn" class:danger={confirming} disabled={!chat.history.length && !confirming} onclick={clear}>
       {confirming ? chat.t.clearConfirm : chat.t.clear}
     </button>
@@ -52,14 +58,20 @@
     </button>
   </header>
   <ol bind:this={list}>
-    {#each chat.history as e (e.id)}
-      <li class={e.role}>
+    {#each chat.history as e, i (e.id)}
+      {#if i === chat.windowStart && i > 0}
+        <li class="divider" dir="auto"><span>{chat.t.windowDivider}</span></li>
+      {/if}
+      <li class={e.role} class:forgotten={i < chat.windowStart}>
         <p dir="auto">{stripTags(e.text).text}{#if e.partial}<span class="cut"> … ({chat.t.partial})</span>{/if}</p>
         <time>{e.role === 'user' ? chat.t.you : chat.t.aura} · {time(e.ts)}</time>
       </li>
     {:else}
       {#if !live}<li class="empty">{chat.t.historyEmpty}</li>{/if}
     {/each}
+    {#if chat.windowStart > 0 && chat.windowStart >= chat.history.length && chat.history.length > 0}
+      <li class="divider" dir="auto"><span>{chat.t.windowDivider}</span></li>
+    {/if}
     {#if live}
       <li class="assistant live"><p dir="auto">{live}</p></li>
     {/if}
@@ -177,6 +189,25 @@
   }
   li.live p {
     opacity: 0.75;
+  }
+  li.forgotten {
+    opacity: 0.45;
+  }
+  li.divider {
+    align-self: stretch;
+    max-width: none;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    margin: 2px 0;
+    color: rgba(185, 168, 240, 0.7);
+    font-size: 11px;
+  }
+  li.divider::before,
+  li.divider::after {
+    content: '';
+    flex: 1;
+    border-top: 1px dashed rgba(185, 168, 240, 0.35);
   }
   time {
     padding: 1px 8px 0;
