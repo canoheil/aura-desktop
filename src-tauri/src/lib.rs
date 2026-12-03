@@ -2,7 +2,8 @@
 //!
 //! Phase 1: transparent always-on-top character window, pixel-accurate click-through, drag-to-move,
 //! tray menu (show/hide, size, always-on-top, reset position, quit) and persisted settings.
-//! Phase 2: Ollama chat (streaming over an IPC channel), in-memory history, Ctrl+Alt+A to open the chat box.
+//! Phase 2: Ollama chat (streaming over an IPC channel), in-memory history, Ctrl+Alt+A to open the chat box;
+//! settings window (AI tab), first-run setup (find Ollama, pick or download a model) and the personality test.
 
 mod ai;
 mod chat;
@@ -11,7 +12,9 @@ mod cursor;
 mod events;
 mod geometry;
 mod persona;
+mod probe;
 mod settings;
+mod tasks;
 mod tray;
 mod window;
 
@@ -26,15 +29,19 @@ use std::{
     thread,
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 pub const MAIN_WINDOW: &str = "main";
+/// Normal (decorated) window, created on demand from settings.html.
+pub const SETTINGS_WINDOW: &str = "settings";
 /// Global shortcut that opens the chat box (also: click Aura, or the tray menu).
 pub const CHAT_SHORTCUT: &str = "Ctrl+Alt+A";
 /// Show the window even if the frontend never reports ready (e.g. WebGL failure), so the error is visible.
 const REVEAL_FALLBACK: Duration = Duration::from_secs(6);
 const SAVE_INTERVAL: Duration = Duration::from_secs(2);
+/// The settings window starts hidden (no white flash) and is shown by `frontend_ready`, or after this.
+const SETTINGS_REVEAL_FALLBACK: Duration = Duration::from_secs(4);
 
 pub struct AppState {
     settings: Mutex<Settings>,
@@ -46,6 +53,12 @@ pub struct AppState {
     debug: bool,
     tray: Mutex<Option<tray::Tray>>,
     chat: Arc<chat::ChatService>,
+    /// The running model download (one at a time).
+    pull: tasks::TaskSlot,
+    /// The running personality test (one at a time).
+    probe: tasks::TaskSlot,
+    /// Last known Ollama status, to emit `EVENT_AI_STATUS` only on changes.
+    ai_status: Mutex<Option<commands::AiStatus>>,
 }
 
 impl AppState {
@@ -58,6 +71,10 @@ impl AppState {
 
     fn ai_settings(&self) -> AiSettings {
         self.settings.lock().map(|s| s.ai.clone()).unwrap_or_default()
+    }
+
+    fn settings_snapshot(&self) -> Settings {
+        self.settings.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     fn with_tray(&self, f: impl FnOnce(&tray::Tray)) {
@@ -115,6 +132,64 @@ pub(crate) fn open_chat(app: &AppHandle) {
     log_err("open-chat event", app.emit_to(MAIN_WINDOW, events::EVENT_OPEN_CHAT, ()));
 }
 
+/// Opens (or brings to front) the settings window. Must not run inside a synchronous command: creating a
+/// window there deadlocks on Windows (callers: tray menu, setup, the async `settings_open`).
+pub(crate) fn open_settings(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(SETTINGS_WINDOW) {
+        log_err("settings unminimize", win.unminimize());
+        log_err("settings show", win.show());
+        log_err("settings focus", win.set_focus());
+        return;
+    }
+    let built = WebviewWindowBuilder::new(app, SETTINGS_WINDOW, WebviewUrl::App("settings.html".into()))
+        .title("Aura · تنظیمات")
+        .inner_size(800.0, 640.0)
+        .min_inner_size(640.0, 520.0)
+        .center()
+        .theme(Some(tauri::Theme::Dark))
+        .visible(false)
+        .build();
+    match built {
+        Ok(win) => {
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(SETTINGS_REVEAL_FALLBACK).await;
+                // Err = the window was already closed.
+                if win.is_visible().is_ok_and(|v| !v) {
+                    log_err("settings fallback show", win.show());
+                }
+            });
+        }
+        Err(e) => eprintln!("[aura] cannot open the settings window: {e}"),
+    }
+}
+
+/// Tells every window the settings changed.
+pub(crate) fn emit_settings(app: &AppHandle) {
+    let settings = app.state::<AppState>().settings_snapshot();
+    log_err("settings event", app.emit(events::EVENT_SETTINGS_CHANGED, settings));
+}
+
+/// Saves a model that was picked automatically (empty setting) so the next turn doesn't pick again.
+pub(crate) fn remember_model(app: &AppHandle, model: String) {
+    let state = app.state::<AppState>();
+    let changed = state.update_settings(|s| {
+        if s.ai.model.is_empty() {
+            s.ai.model = model;
+            true
+        } else {
+            false
+        }
+    });
+    if changed == Some(true) {
+        emit_settings(app);
+    }
+}
+
+/// Shows Aura without opening the chat box (first hello after the setup).
+pub(crate) fn show_aura(app: &AppHandle) {
+    set_visible(app, true);
+}
+
 pub(crate) fn toggle_visibility(app: &AppHandle) {
     let visible = main_window(app).and_then(|w| w.is_visible().ok()).unwrap_or(false);
     set_visible(app, !visible);
@@ -135,6 +210,7 @@ pub(crate) fn on_menu_event(app: &AppHandle, id: &str) {
     match id {
         tray::ID_TOGGLE => toggle_visibility(app),
         tray::ID_CHAT => open_chat(app),
+        tray::ID_SETTINGS => open_settings(app),
         tray::ID_ON_TOP => {
             let Some(on) = state.update_settings(|s| {
                 s.always_on_top = !s.always_on_top;
@@ -172,6 +248,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let settings = settings_path.as_deref().map(Settings::load).unwrap_or_default();
+    let first_run = !settings.first_run_done;
     let debug = std::env::var("AURA_DEBUG").is_ok_and(|v| v == "1");
 
     let win = main_window(app.handle()).ok_or("main window missing from tauri.conf.json")?;
@@ -188,6 +265,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         debug,
         tray: Mutex::new(Some(tray)),
         chat: Arc::new(chat::ChatService::new()),
+        pull: tasks::TaskSlot::default(),
+        probe: tasks::TaskSlot::default(),
+        ai_status: Mutex::new(None),
     });
 
     cursor::spawn(app.handle().clone());
@@ -221,6 +301,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
         }),
     );
+    // First run: the setup screen (find Ollama, pick or download a model) opens next to Aura.
+    if first_run {
+        open_settings(app.handle());
+    }
     Ok(())
 }
 
@@ -237,7 +321,15 @@ pub fn run() {
             commands::history_clear,
             commands::ai_status,
             commands::ai_models,
-            commands::ai_model_caps
+            commands::ai_model_caps,
+            commands::ai_pull_model,
+            commands::ai_pull_cancel,
+            commands::ai_test_model,
+            commands::ai_test_cancel,
+            commands::settings_get,
+            commands::settings_set,
+            commands::settings_open,
+            commands::open_external
         ])
         .setup(setup)
         .on_window_event(|win, event| {

@@ -7,7 +7,7 @@ pub mod types;
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
-use types::{AiError, ChatRequest, Flow, ModelCaps, ModelInfo, Piece, ProviderInfo, StreamEnd};
+use types::{AiError, ChatRequest, ErrorKind, Flow, ModelCaps, ModelInfo, Piece, ProviderInfo, PullProgress, StreamEnd};
 
 #[async_trait]
 pub trait ChatProvider: Send + Sync {
@@ -25,4 +25,15 @@ pub trait ChatProvider: Send + Sync {
         cancel: &CancellationToken,
         on_piece: &mut (dyn FnMut(Piece) -> Flow + Send),
     ) -> Result<StreamEnd, AiError>;
+    /// Downloads a model, reporting progress; `Ok` once it is installed. Cancelling closes the connection,
+    /// which stops the download (Ollama keeps the finished layers, so a retry resumes).
+    async fn pull(
+        &self,
+        model: &str,
+        cancel: &CancellationToken,
+        on_progress: &mut (dyn FnMut(PullProgress) + Send),
+    ) -> Result<(), AiError> {
+        let _ = (model, cancel, on_progress);
+        Err(AiError::new(ErrorKind::Provider, "this provider can't download models"))
+    }
 }

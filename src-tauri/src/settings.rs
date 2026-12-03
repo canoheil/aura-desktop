@@ -18,6 +18,28 @@ pub struct Settings {
     /// Window top-left in physical px. `None` = bottom-right of the primary monitor.
     pub position: Option<SavedPosition>,
     pub ai: AiSettings,
+    /// The first-run setup (find Ollama, pick or download a model) was finished or skipped. Until then the
+    /// settings window opens in setup mode at startup.
+    pub first_run_done: bool,
+}
+
+/// What the settings window may change (`settings_set`). Window size/position stay with the main window, so
+/// a stale copy in the settings window can never move Aura back.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SettingsPatch {
+    pub ai: Option<AiSettings>,
+    pub first_run_done: Option<bool>,
+}
+
+/// What a patch actually changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub any: bool,
+    /// Server address or model: the AI status must be checked again.
+    pub connection: bool,
+    /// `first_run_done` went from false to true.
+    pub first_run_completed: bool,
 }
 
 /// Ollama connection + generation settings (docs/AI_PROVIDERS.md, "تنظیمات").
@@ -114,10 +136,8 @@ impl AiSettings {
         if self.provider != PROVIDER_OLLAMA {
             self.provider = d.provider;
         }
-        self.base_url = clean_text(&self.base_url, 200);
-        if self.base_url.is_empty() {
-            self.base_url = d.base_url;
-        }
+        // "localhost:11434/api/" → "http://localhost:11434" (empty → the default address).
+        self.base_url = crate::ai::ollama::normalize_base_url(&clean_text(&self.base_url, 200));
         self.model = clean_text(&self.model, 200);
         self.num_ctx = self.num_ctx.clamp(2048, 262_144);
         let keep_alive = clean_text(&self.keep_alive, 16);
@@ -142,7 +162,7 @@ pub struct SavedPosition {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { version: SETTINGS_VERSION, scale: 1.0, always_on_top: true, position: None, ai: AiSettings::default() }
+        Self { version: SETTINGS_VERSION, scale: 1.0, always_on_top: true, position: None, ai: AiSettings::default(), first_run_done: false }
     }
 }
 
@@ -151,8 +171,29 @@ impl Settings {
     pub fn sanitized(mut self) -> Self {
         self.scale = if self.scale.is_finite() { self.scale.clamp(MIN_SCALE, MAX_SCALE) } else { 1.0 };
         self.ai = self.ai.sanitized();
+        // Files from before the setup screen existed: a chosen model means Aura was already set up.
+        if !self.ai.model.is_empty() {
+            self.first_run_done = true;
+        }
         self.version = SETTINGS_VERSION;
         self
+    }
+
+    /// Applies a patch from the settings window (sanitized) and reports what changed.
+    pub fn apply(&mut self, patch: SettingsPatch) -> Changes {
+        let before = self.clone();
+        if let Some(ai) = patch.ai {
+            self.ai = ai;
+        }
+        if let Some(done) = patch.first_run_done {
+            self.first_run_done = done;
+        }
+        *self = std::mem::take(self).sanitized();
+        Changes {
+            any: *self != before,
+            connection: self.ai.base_url != before.ai.base_url || self.ai.model != before.ai.model,
+            first_run_completed: self.first_run_done && !before.first_run_done,
+        }
     }
 
     /// Never fails: a missing or broken file yields defaults (a broken file is kept as `.bad` for inspection).
@@ -277,6 +318,41 @@ mod tests {
         assert_eq!(ai.reply.chat.num_predict, 8192);
         assert_eq!(ai.reply.chat.soft_sentences, 3, "missing fields keep their defaults");
         assert_eq!(ai.reply.detail, ReplySettings::default().detail);
+    }
+
+    #[test]
+    fn base_url_is_normalized() {
+        let ai = AiSettings { base_url: " localhost:11434/api/ ".into(), ..AiSettings::default() }.sanitized();
+        assert_eq!(ai.base_url, "http://localhost:11434");
+    }
+
+    #[test]
+    fn a_chosen_model_means_setup_was_done() {
+        let s: Settings = serde_json::from_str(r#"{"ai":{"model":"gemma4:e2b"}}"#).unwrap();
+        assert!(s.sanitized().first_run_done);
+        let s: Settings = serde_json::from_str(r#"{"ai":{"model":""}}"#).unwrap();
+        assert!(!s.sanitized().first_run_done);
+    }
+
+    #[test]
+    fn patches_report_what_changed() {
+        let mut s = Settings { scale: 1.25, position: Some(SavedPosition { x: 5, y: 6 }), ..Settings::default() };
+        assert_eq!(s.apply(SettingsPatch::default()), Changes::default());
+
+        let ai = AiSettings { user_name: "  Sara ".into(), ..s.ai.clone() };
+        let c = s.apply(SettingsPatch { ai: Some(ai), first_run_done: None });
+        assert_eq!(c, Changes { any: true, connection: false, first_run_completed: false });
+        assert_eq!(s.ai.user_name, "Sara");
+
+        let ai = AiSettings { model: "gemma4:e4b".into(), num_ctx: 1, ..s.ai.clone() };
+        let c = s.apply(SettingsPatch { ai: Some(ai), first_run_done: Some(true) });
+        assert_eq!(c, Changes { any: true, connection: true, first_run_completed: true });
+        assert_eq!(s.ai.num_ctx, 2048, "patches are sanitized");
+        // Window state is never touched by the settings window.
+        assert_eq!((s.scale, s.position), (1.25, Some(SavedPosition { x: 5, y: 6 })));
+
+        let c = s.apply(SettingsPatch { ai: None, first_run_done: Some(true) });
+        assert_eq!(c, Changes::default());
     }
 
     #[test]

@@ -145,7 +145,38 @@ pub fn effective_think(requested: bool, caps: Option<&ModelCaps>) -> bool {
     requested && caps.is_some_and(|c| c.capabilities.iter().any(|x| x == "thinking"))
 }
 
-fn soft_limit(limits: ReplyLimits) -> SoftLimit {
+/// Key of the caps cache: the same model name on another server can be a different model.
+pub fn caps_key(base_url: &str, model: &str) -> String {
+    format!("{}|{model}", normalize_base_url(base_url))
+}
+
+/// Generation options for one reply: the context size (configured, capped by the model) and thinking (only
+/// if asked for and supported).
+pub fn gen_options(cfg: &AiSettings, caps: Option<&ModelCaps>, limits: ReplyLimits) -> GenOptions {
+    GenOptions {
+        num_ctx: effective_num_ctx(cfg.num_ctx, caps.and_then(|c| c.context_length)),
+        temperature: cfg.temperature,
+        num_predict: limits.num_predict,
+        keep_alive: cfg.keep_alive.clone(),
+        think: effective_think(cfg.think, caps),
+    }
+}
+
+/// The configured model, or (setting empty) the best installed one. The second value is `Some` when the
+/// model was picked automatically, so the caller can remember it.
+pub async fn resolve_model(provider: &dyn ChatProvider, cfg: &AiSettings) -> Result<(String, Option<String>), AiError> {
+    let configured = cfg.model.trim();
+    if !configured.is_empty() {
+        return Ok((configured.to_string(), None));
+    }
+    let models = provider.list_models().await?;
+    match pick_default_model(&models) {
+        Some(m) => Ok((m.clone(), Some(m))),
+        None => Err(AiError::new(ErrorKind::ModelMissing, "no models installed")),
+    }
+}
+
+pub(crate) fn soft_limit(limits: ReplyLimits) -> SoftLimit {
     SoftLimit {
         max_sentences: if limits.soft_sentences == 0 { usize::MAX } else { limits.soft_sentences as usize },
         soft_chars: limits.soft_chars as usize,
@@ -208,11 +239,11 @@ pub fn fit_window(entries: &[HistoryEntry], window_start: usize, budget: usize, 
     }
 }
 
-fn cancelled() -> AiError {
+pub(crate) fn cancelled() -> AiError {
     AiError::new(ErrorKind::Cancelled, "cancelled")
 }
 
-async fn or_cancel<T>(cancel: &CancellationToken, fut: impl Future<Output = Result<T, AiError>>) -> Result<T, AiError> {
+pub(crate) async fn or_cancel<T>(cancel: &CancellationToken, fut: impl Future<Output = Result<T, AiError>>) -> Result<T, AiError> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(cancelled()),
@@ -315,7 +346,8 @@ impl ChatService {
         n
     }
 
-    async fn caps_for(&self, provider: &dyn ChatProvider, key: &str, model: &str) -> Result<ModelCaps, AiError> {
+    /// Cached `/api/show` result for `key` (see `caps_key`).
+    pub async fn caps_for(&self, provider: &dyn ChatProvider, key: &str, model: &str) -> Result<ModelCaps, AiError> {
         if let Some(c) = self.caps.lock().ok().and_then(|m| m.get(key).cloned()) {
             return Ok(c);
         }
@@ -329,6 +361,13 @@ impl ChatService {
     fn forget_caps(&self, key: &str) {
         if let Ok(mut m) = self.caps.lock() {
             m.remove(key);
+        }
+    }
+
+    /// After a model was downloaded (it may replace one with the same name) or the server changed.
+    pub fn forget_all_caps(&self) {
+        if let Ok(mut m) = self.caps.lock() {
+            m.clear();
         }
     }
 
@@ -355,30 +394,20 @@ impl ChatService {
         }
 
         // ── model ──
-        let model = if cfg.model.trim().is_empty() {
-            match or_cancel(&cancel, provider.list_models()).await {
-                Ok(models) => match pick_default_model(&models) {
-                    Some(m) => {
-                        outcome.resolved_model = Some(m.clone());
-                        m
-                    }
-                    None => {
-                        emit(error_event(&AiError::new(ErrorKind::ModelMissing, "no models installed")));
-                        return outcome;
-                    }
-                },
-                Err(e) => {
-                    emit(error_event(&e));
-                    return outcome;
-                }
+        let model = match or_cancel(&cancel, resolve_model(provider, cfg)).await {
+            Ok((model, picked)) => {
+                outcome.resolved_model = picked;
+                model
             }
-        } else {
-            cfg.model.trim().to_string()
+            Err(e) => {
+                emit(error_event(&e));
+                return outcome;
+            }
         };
 
         // ── caps → context size ──
-        let caps_key = format!("{}|{model}", normalize_base_url(&cfg.base_url));
-        let caps = match or_cancel(&cancel, self.caps_for(provider, &caps_key, &model)).await {
+        let key = caps_key(&cfg.base_url, &model);
+        let caps = match or_cancel(&cancel, self.caps_for(provider, &key, &model)).await {
             Ok(c) => Some(c),
             Err(e) if matches!(e.kind, ErrorKind::Unreachable | ErrorKind::ModelMissing | ErrorKind::Cancelled) => {
                 emit(error_event(&e));
@@ -389,12 +418,13 @@ impl ChatService {
                 None
             }
         };
-        let num_ctx = effective_num_ctx(cfg.num_ctx, caps.as_ref().and_then(|c| c.context_length));
-        let compact = num_ctx < persona::STANDARD_CTX;
         let limits = match persona::detect_reply_mode(&text) {
             ReplyMode::Chat => cfg.reply.chat,
             ReplyMode::Detail => cfg.reply.detail,
         };
+        let options = gen_options(cfg, caps.as_ref(), limits);
+        let num_ctx = options.num_ctx;
+        let compact = num_ctx < persona::STANDARD_CTX;
 
         // ── prompt ──
         let system = Message::new(Role::System, persona::system_prompt(&cfg.user_name, num_ctx));
@@ -402,13 +432,6 @@ impl ChatService {
         let fixed = message_tokens(&system) + message_tokens(&turn) + limits.num_predict as usize;
         let usable = (num_ctx as f32 * (1.0 - SAFETY_MARGIN)) as usize;
         let budget = usable.saturating_sub(fixed);
-        let options = GenOptions {
-            num_ctx,
-            temperature: cfg.temperature,
-            num_predict: limits.num_predict,
-            keep_alive: cfg.keep_alive.clone(),
-            think: effective_think(cfg.think, caps.as_ref()),
-        };
 
         let message_id = self.next_id("a", clock.ts_ms);
         emit(ChatEvent::Start { message_id: message_id.clone(), model: model.clone() });
@@ -478,7 +501,7 @@ impl ChatService {
                 Err(e) => {
                     save(reply, true);
                     if e.kind == ErrorKind::ModelMissing {
-                        self.forget_caps(&caps_key);
+                        self.forget_caps(&key);
                     }
                     emit(error_event(&e));
                 }

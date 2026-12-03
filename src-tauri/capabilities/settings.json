@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings",
+  "description": "Settings window: events and basic window queries. App commands (settings_get, ai_pull_model, …) need no permission.",
+  "windows": ["settings"],
+  "permissions": ["core:default"]
+}

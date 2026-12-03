@@ -1,6 +1,6 @@
 //! Provider-neutral chat types shared by the AI layer, the chat service and the IPC boundary.
-//! The serialized shapes of `ChatEvent`, `ModelInfo`, `ModelCaps` and `AiStatus` are mirrored in
-//! src/lib/ipc/chat.ts — keep them in sync.
+//! The serialized shapes of `ChatEvent`, `ModelInfo`, `ModelCaps`, `AiStatus` and `PullProgress` are
+//! mirrored in src/lib/ipc/chat.ts and src/lib/ipc/settings.ts — keep them in sync.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -149,6 +149,32 @@ pub struct ModelCaps {
 }
 
 /// Streamed to the frontend over a `tauri::ipc::Channel` for one `chat_send`.
+/// What a model download (`/api/pull`) is doing right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullPhase {
+    Manifest,
+    Downloading,
+    Verifying,
+    /// Writing the manifest / removing unused layers.
+    Writing,
+    Success,
+    /// A status line we don't know (shown as is).
+    Other,
+}
+
+/// Download progress, summed over all layers of the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullProgress {
+    pub phase: PullPhase,
+    /// Ollama's raw status line.
+    pub status: String,
+    /// Bytes.
+    pub completed: u64,
+    pub total: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum ChatEvent {

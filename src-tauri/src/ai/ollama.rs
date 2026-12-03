@@ -1,5 +1,5 @@
 //! Ollama native API client (docs/AI_PROVIDERS.md): `/api/version`, `/api/tags`, `/api/show`, streaming
-//! `/api/chat` (NDJSON). Everything runs in Rust; the webview never talks to Ollama directly.
+//! `/api/chat` and `/api/pull` (NDJSON). Everything runs in Rust; the webview never talks to Ollama directly.
 
 use super::stream::{parse_chat_line, LineSplitter};
 use super::types::*;
@@ -16,6 +16,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(4);
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const SHOW_TIMEOUT: Duration = Duration::from_secs(20);
+/// Max silence during a download. Ollama reports progress several times a second while downloading, but
+/// verifying the sha256 of a multi-GB layer can take a while without a line.
+const PULL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Longest model name we send (Ollama names are `namespace/model:tag`).
+pub const MAX_MODEL_NAME: usize = 200;
 
 pub struct OllamaProvider {
     client: reqwest::Client,
@@ -143,6 +148,109 @@ fn context_length(info: &HashMap<String, Value>) -> Option<u32> {
         }
     }
     info.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| as_u32(v))
+}
+
+/// `" gemma4:e2b "` → `gemma4:e2b`; rejects empty names, whitespace inside and over-long input.
+pub fn clean_model_name(input: &str) -> Result<String, AiError> {
+    let name = input.trim();
+    if name.is_empty() {
+        return Err(AiError::new(ErrorKind::ModelMissing, "no model given"));
+    }
+    if name.chars().count() > MAX_MODEL_NAME || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AiError::new(ErrorKind::Provider, format!("invalid model name: {name}")));
+    }
+    Ok(name.to_string())
+}
+
+// ───────────────────────────── /api/pull ─────────────────────────────
+
+#[derive(Deserialize)]
+struct PullLine {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    digest: String,
+    #[serde(default)]
+    total: u64,
+    #[serde(default)]
+    completed: u64,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Ollama's status line → phase. Layer downloads are "pulling <digest-prefix>" (with a digest); the fast
+/// path for tensor models reports everything as "pulling model".
+fn pull_phase(status: &str, has_digest: bool) -> PullPhase {
+    let s = status.trim().to_ascii_lowercase();
+    if s == "success" {
+        PullPhase::Success
+    } else if s.contains("manifest") && s.starts_with("pulling") {
+        PullPhase::Manifest
+    } else if has_digest || s.starts_with("pulling") || s.starts_with("downloading") {
+        PullPhase::Downloading
+    } else if s.starts_with("verifying") {
+        PullPhase::Verifying
+    } else if s.starts_with("writing") || s.contains("unused layers") {
+        PullPhase::Writing
+    } else {
+        PullPhase::Other
+    }
+}
+
+/// A failed pull. "file does not exist" / "manifest unknown" = no such model or tag in the registry.
+fn pull_error(status: Option<u16>, message: &str) -> AiError {
+    let lower = message.to_lowercase();
+    if lower.contains("file does not exist") || lower.contains("manifest unknown") || lower.contains("not found") {
+        return AiError::new(ErrorKind::ModelMissing, message.trim());
+    }
+    let mut e = classify_error(status, message);
+    if e.kind == ErrorKind::TooLong {
+        e.kind = ErrorKind::Provider; // a pull has no context; don't let a stray word mislead the UI
+    }
+    e
+}
+
+/// Folds `/api/pull` lines into one progress value: bytes are summed over all layers (each layer reports
+/// its own `total`/`completed`), so the bar moves once from 0 to 100% instead of restarting per layer.
+#[derive(Debug, Default)]
+pub struct PullTracker {
+    layers: HashMap<String, (u64, u64)>,
+    succeeded: bool,
+}
+
+impl PullTracker {
+    /// `Ok(None)` for lines that carry nothing new (blank or unparsable); `Err` for a streamed error.
+    pub fn line(&mut self, line: &str) -> Result<Option<PullProgress>, AiError> {
+        let parsed: PullLine = match serde_json::from_str(line) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[aura] ollama pull: skipping bad line ({e})");
+                return Ok(None);
+            }
+        };
+        if let Some(message) = parsed.error.filter(|m| !m.trim().is_empty()) {
+            return Err(pull_error(None, &message));
+        }
+        let has_digest = !parsed.digest.is_empty();
+        if has_digest && parsed.total > 0 {
+            let entry = self.layers.entry(parsed.digest).or_insert((0, 0));
+            entry.0 = parsed.total;
+            // Progress never goes backwards (a retried chunk may report less for a moment).
+            entry.1 = entry.1.max(parsed.completed).min(parsed.total);
+        }
+        let phase = pull_phase(&parsed.status, has_digest);
+        if phase == PullPhase::Success {
+            self.succeeded = true;
+        }
+        let (total, completed) = self.layers.values().fold((0u64, 0u64), |(t, c), (lt, lc)| (t + lt, c + lc));
+        let completed = if phase == PullPhase::Success { total } else { completed };
+        Ok(Some(PullProgress { phase, status: parsed.status.trim().to_string(), completed, total }))
+    }
+
+    /// Ollama sent its final "success".
+    pub fn succeeded(&self) -> bool {
+        self.succeeded
+    }
 }
 
 pub fn chat_body(req: &ChatRequest) -> Value {
@@ -291,6 +399,62 @@ impl ChatProvider for OllamaProvider {
             }
         }
     }
+
+    async fn pull(
+        &self,
+        model: &str,
+        cancel: &CancellationToken,
+        on_progress: &mut (dyn FnMut(PullProgress) + Send),
+    ) -> Result<(), AiError> {
+        let model = clean_model_name(model)?;
+        let idle = PULL_IDLE_TIMEOUT.max(self.idle_timeout);
+        let send = self.client.post(self.url("/api/pull")).json(&json!({ "model": model, "stream": true })).send();
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            r = tokio::time::timeout(idle, send) => r.map_err(|_| timed_out(idle))?.map_err(map_reqwest)?,
+        };
+        let status = resp.status();
+        let mut resp = match check_status(resp).await {
+            Ok(r) => r,
+            Err(e) => return Err(pull_error(Some(status.as_u16()), &e.message)),
+        };
+        let mut lines = LineSplitter::default();
+        let mut tracker = PullTracker::default();
+        loop {
+            // Dropping `resp` (cancel/return) closes the connection; Ollama then stops the download but keeps
+            // the finished parts, so pulling again resumes.
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(cancelled()),
+                c = tokio::time::timeout(idle, resp.chunk()) => c.map_err(|_| timed_out(idle))?,
+            };
+            let mut feed = |line: &str| -> Result<(), AiError> {
+                if let Some(p) = tracker.line(line)? {
+                    on_progress(p);
+                }
+                Ok(())
+            };
+            match chunk {
+                Ok(Some(bytes)) => {
+                    for line in lines.push(&bytes) {
+                        feed(&line)?;
+                    }
+                }
+                Ok(None) => {
+                    if let Some(line) = lines.finish() {
+                        feed(&line)?;
+                    }
+                    return if tracker.succeeded() {
+                        Ok(())
+                    } else {
+                        Err(AiError::new(ErrorKind::Provider, "the download stopped before it finished"))
+                    };
+                }
+                Err(e) => return Err(map_reqwest(e)),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +513,71 @@ mod tests {
         assert_eq!(b["options"]["num_ctx"], json!(8192));
         assert_eq!(b["options"]["num_predict"], json!(200));
         assert_eq!(b["messages"][1], json!({"role":"user","content":"سلام"}));
+    }
+
+    #[test]
+    fn model_names_are_cleaned() {
+        assert_eq!(clean_model_name("  gemma4:e2b \n").unwrap(), "gemma4:e2b");
+        assert_eq!(clean_model_name("hf.co/bartowski/x-GGUF:Q4_K_M").unwrap(), "hf.co/bartowski/x-GGUF:Q4_K_M");
+        assert_eq!(clean_model_name("   ").unwrap_err().kind, ErrorKind::ModelMissing);
+        assert_eq!(clean_model_name("gemma4 e2b").unwrap_err().kind, ErrorKind::Provider);
+        assert!(clean_model_name(&"x".repeat(MAX_MODEL_NAME + 1)).is_err());
+    }
+
+    fn pull_line(v: Value) -> String {
+        v.to_string()
+    }
+
+    #[test]
+    fn pull_progress_is_summed_over_layers_and_never_goes_back() {
+        let mut t = PullTracker::default();
+        let p = t.line(&pull_line(json!({"status":"pulling manifest"}))).unwrap().unwrap();
+        assert_eq!((p.phase, p.completed, p.total), (PullPhase::Manifest, 0, 0));
+
+        let p = t.line(&pull_line(json!({"status":"pulling aaa","digest":"sha256:aaa","total":1000}))).unwrap().unwrap();
+        assert_eq!((p.phase, p.completed, p.total), (PullPhase::Downloading, 0, 1000));
+        let p = t.line(&pull_line(json!({"status":"pulling aaa","digest":"sha256:aaa","total":1000,"completed":600}))).unwrap().unwrap();
+        assert_eq!((p.completed, p.total), (600, 1000));
+        // A second layer joins: the total grows, finished bytes stay.
+        let p = t.line(&pull_line(json!({"status":"pulling bbb","digest":"sha256:bbb","total":200,"completed":50}))).unwrap().unwrap();
+        assert_eq!((p.completed, p.total), (650, 1200));
+        // A smaller report for the first layer doesn't move the bar back; over-reports are capped.
+        let p = t.line(&pull_line(json!({"status":"pulling aaa","digest":"sha256:aaa","total":1000,"completed":500}))).unwrap().unwrap();
+        assert_eq!(p.completed, 650);
+        let p = t.line(&pull_line(json!({"status":"pulling bbb","digest":"sha256:bbb","total":200,"completed":999}))).unwrap().unwrap();
+        assert_eq!(p.completed, 800);
+
+        assert_eq!(t.line(&pull_line(json!({"status":"verifying sha256 digest"}))).unwrap().unwrap().phase, PullPhase::Verifying);
+        assert_eq!(t.line(&pull_line(json!({"status":"writing manifest"}))).unwrap().unwrap().phase, PullPhase::Writing);
+        assert_eq!(t.line(&pull_line(json!({"status":"removing unused layers"}))).unwrap().unwrap().phase, PullPhase::Writing);
+        assert!(!t.succeeded());
+        let p = t.line(&pull_line(json!({"status":"success"}))).unwrap().unwrap();
+        assert_eq!((p.phase, p.completed, p.total), (PullPhase::Success, 1200, 1200));
+        assert!(t.succeeded());
+    }
+
+    #[test]
+    fn pull_fast_path_and_odd_lines() {
+        let mut t = PullTracker::default();
+        let p = t
+            .line(&pull_line(json!({"status":"pulling model","digest":"sha256:model","total":5000,"completed":2500})))
+            .unwrap()
+            .unwrap();
+        assert_eq!((p.phase, p.completed, p.total), (PullPhase::Downloading, 2500, 5000));
+        assert_eq!(t.line("not json").unwrap(), None);
+        let p = t.line(&pull_line(json!({"status":"something new"}))).unwrap().unwrap();
+        assert_eq!((p.phase, p.status.as_str(), p.completed), (PullPhase::Other, "something new", 2500));
+    }
+
+    #[test]
+    fn pull_errors_are_classified() {
+        let mut t = PullTracker::default();
+        let e = t.line(r#"{"error":"pull model manifest: file does not exist"}"#).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ModelMissing);
+        let e = t.line(r#"{"error":"max retries exceeded: dial tcp: lookup registry.ollama.ai: no such host"}"#).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Provider);
+        assert!(e.message.contains("no such host"));
+        assert_eq!(pull_error(Some(400), "invalid model name").kind, ErrorKind::Provider);
     }
 
     // ── against a tiny fake HTTP server ──
@@ -523,6 +752,77 @@ mod tests {
         let p = OllamaProvider::new(&base, Duration::from_millis(300)).unwrap();
         let r = p.chat(&request(), &CancellationToken::new(), &mut |_| Flow::Continue).await;
         assert_eq!(r.unwrap_err().kind, ErrorKind::Timeout);
+    }
+
+    async fn pull_from(base: &str, cancel: &CancellationToken) -> (Result<(), AiError>, Vec<PullProgress>) {
+        let p = OllamaProvider::new(base, Duration::from_secs(5)).unwrap();
+        let mut got = Vec::new();
+        let r = p.pull("gemma4:e2b", cancel, &mut |pr| got.push(pr)).await;
+        (r, got)
+    }
+
+    #[tokio::test]
+    async fn pull_streams_progress_until_success() {
+        let line = |v: Value| format!("{v}\n");
+        let (base, seen) = serve_once(Some(vec![
+            ndjson_head(),
+            line(json!({"status":"pulling manifest"})),
+            line(json!({"status":"pulling aaa","digest":"sha256:aaa","total":100,"completed":40})),
+            line(json!({"status":"pulling aaa","digest":"sha256:aaa","total":100,"completed":100})),
+            line(json!({"status":"verifying sha256 digest"})),
+            line(json!({"status":"writing manifest"})),
+            line(json!({"status":"success"})),
+        ]))
+        .await;
+        let (r, got) = pull_from(&base, &CancellationToken::new()).await;
+        r.unwrap();
+        let phases: Vec<PullPhase> = got.iter().map(|p| p.phase).collect();
+        assert_eq!(
+            phases,
+            vec![PullPhase::Manifest, PullPhase::Downloading, PullPhase::Downloading, PullPhase::Verifying, PullPhase::Writing, PullPhase::Success]
+        );
+        assert_eq!((got[1].completed, got[1].total), (40, 100));
+        let req = seen.lock().unwrap().clone();
+        assert!(req.starts_with("POST /api/pull "), "{req}");
+        assert!(req.contains("\"model\":\"gemma4:e2b\""));
+        assert!(req.contains("\"stream\":true"));
+    }
+
+    #[tokio::test]
+    async fn pull_that_stops_early_is_an_error() {
+        let (base, _) = serve_once(Some(vec![
+            ndjson_head(),
+            format!("{}\n", json!({"status":"pulling aaa","digest":"sha256:aaa","total":100,"completed":40})),
+        ]))
+        .await;
+        let (r, got) = pull_from(&base, &CancellationToken::new()).await;
+        assert_eq!(r.unwrap_err().kind, ErrorKind::Provider);
+        assert_eq!(got.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pull_of_an_unknown_model_is_model_missing() {
+        let (base, _) = serve_once(Some(vec![
+            ndjson_head(),
+            format!("{}\n", json!({"status":"pulling manifest"})),
+            "{\"error\":\"pull model manifest: file does not exist\"}\n".into(),
+        ]))
+        .await;
+        let (r, _) = pull_from(&base, &CancellationToken::new()).await;
+        assert_eq!(r.unwrap_err().kind, ErrorKind::ModelMissing);
+    }
+
+    #[tokio::test]
+    async fn pull_can_be_cancelled() {
+        let (base, _) = serve_once(None).await;
+        let token = CancellationToken::new();
+        let t2 = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            t2.cancel();
+        });
+        let (r, _) = pull_from(&base, &token).await;
+        assert_eq!(r.unwrap_err().kind, ErrorKind::Cancelled);
     }
 
     #[tokio::test]

@@ -1,15 +1,17 @@
 //! IPC commands called from src/lib/ipc/index.ts.
 
 use crate::ai::{
-    ollama::{normalize_base_url, OllamaProvider},
-    types::{AiError, ChatEvent, ErrorKind, ModelCaps, ModelInfo},
+    ollama::{clean_model_name, normalize_base_url, OllamaProvider},
+    types::{AiError, ChatEvent, ErrorKind, ModelCaps, ModelInfo, PullPhase, PullProgress},
     ChatProvider,
 };
 use crate::chat::{Clock, HistoryEntry};
-use crate::{AppState, MAIN_WINDOW};
+use crate::probe::ProbeEvent;
+use crate::settings::{AiSettings, Settings, SettingsPatch};
+use crate::{events, log_err, AppState, MAIN_WINDOW};
 use serde::Serialize;
-use std::time::Duration;
-use tauri::{ipc::Channel, AppHandle, Manager, State, WebviewWindow};
+use std::time::{Duration, Instant};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State, WebviewWindow};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,11 +26,12 @@ pub fn get_app_state(state: State<'_, AppState>) -> AppStatePayload {
     AppStatePayload { scale, debug: state.debug }
 }
 
-/// First frame is on screen → reveal the window (it starts hidden to avoid an empty/white flash).
+/// First frame is on screen → reveal the window (both windows start hidden to avoid an empty/white flash).
 #[tauri::command]
 pub fn frontend_ready(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
     if window.label() != MAIN_WINDOW {
-        return Ok(());
+        window.show().map_err(|e| e.to_string())?;
+        return window.set_focus().map_err(|e| e.to_string());
     }
     crate::reveal_once(&window, &state).map_err(|e| e.to_string())
 }
@@ -40,8 +43,23 @@ pub fn set_click_through(window: WebviewWindow, ignore: bool) -> Result<(), Stri
 
 // ───────────────────────────── chat & AI (phase 2) ─────────────────────────────
 
-fn provider_for(cfg: &crate::settings::AiSettings) -> Result<OllamaProvider, AiError> {
+fn provider_for(cfg: &AiSettings) -> Result<OllamaProvider, AiError> {
     OllamaProvider::new(&cfg.base_url, Duration::from_secs(cfg.timeout_secs.into()))
+}
+
+/// The saved AI settings, optionally pointed at another server: the settings window checks an address
+/// before it is saved.
+fn ai_settings_for(state: &AppState, base_url: Option<String>) -> AiSettings {
+    let mut cfg = state.ai_settings();
+    if let Some(url) = base_url.filter(|u| !u.trim().is_empty()) {
+        cfg.base_url = normalize_base_url(&url);
+    }
+    cfg
+}
+
+fn local_clock() -> Clock {
+    let now = chrono::Local::now();
+    Clock { local: now.naive_local(), ts_ms: now.timestamp_millis() }
 }
 
 /// Starts a reply; events stream over `on_event` and always end with one `done` or `error`. A running reply
@@ -62,16 +80,10 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, text: String, on_ev
         };
         match provider_for(&cfg) {
             Ok(provider) => {
-                let now = chrono::Local::now();
-                let clock = Clock { local: now.naive_local(), ts_ms: now.timestamp_millis() };
-                let outcome = chat.run_turn(&provider, &cfg, &text, clock, token, &emit).await;
+                let outcome = chat.run_turn(&provider, &cfg, &text, local_clock(), token, &emit).await;
                 if let Some(model) = outcome.resolved_model {
                     eprintln!("[aura] chat: using model {model}");
-                    app.state::<AppState>().update_settings(|s| {
-                        if s.ai.model.is_empty() {
-                            s.ai.model = model;
-                        }
-                    });
+                    crate::remember_model(&app, model);
                 }
             }
             Err(e) => emit(ChatEvent::Error { kind: e.kind, message: e.message }),
@@ -96,7 +108,7 @@ pub fn history_clear(state: State<'_, AppState>) {
     state.chat.clear();
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiStatus {
     reachable: bool,
@@ -107,33 +119,199 @@ pub struct AiStatus {
     error: Option<AiError>,
 }
 
-/// Health check (`/api/version`). Never fails: an unreachable server is a normal status.
-#[tauri::command]
-pub async fn ai_status(state: State<'_, AppState>) -> Result<AiStatus, String> {
-    let cfg = state.ai_settings();
+async fn check_status(cfg: &AiSettings) -> AiStatus {
     let base_url = normalize_base_url(&cfg.base_url);
-    let result = match provider_for(&cfg) {
+    let result = match provider_for(cfg) {
         Ok(p) => p.health().await,
         Err(e) => Err(e),
     };
-    Ok(match result {
-        Ok(info) => AiStatus { reachable: true, version: Some(info.version), base_url, model: cfg.model, error: None },
-        Err(e) => AiStatus { reachable: false, version: None, base_url, model: cfg.model, error: Some(e) },
-    })
+    match result {
+        Ok(info) => AiStatus { reachable: true, version: Some(info.version), base_url, model: cfg.model.clone(), error: None },
+        Err(e) => AiStatus { reachable: false, version: None, base_url, model: cfg.model.clone(), error: Some(e) },
+    }
+}
+
+/// Stores the status of the saved settings and tells every window if it changed (the error text alone
+/// doesn't count, so a flaky message can't spam events).
+fn publish_status(app: &AppHandle, status: &AiStatus) {
+    let state = app.state::<AppState>();
+    let changed = match state.ai_status.lock() {
+        Ok(mut last) => {
+            let same = last.as_ref().is_some_and(|l| {
+                (l.reachable, &l.version, &l.base_url, &l.model) == (status.reachable, &status.version, &status.base_url, &status.model)
+            });
+            *last = Some(status.clone());
+            !same
+        }
+        Err(_) => false,
+    };
+    if changed {
+        log_err("ai status event", app.emit(events::EVENT_AI_STATUS, status.clone()));
+    }
+}
+
+/// Health check (`/api/version`). Never fails: an unreachable server is a normal status. With `base_url` it
+/// checks that address instead of the saved one (and doesn't publish the result).
+#[tauri::command]
+pub async fn ai_status(app: AppHandle, state: State<'_, AppState>, base_url: Option<String>) -> Result<AiStatus, String> {
+    let is_saved = base_url.as_deref().is_none_or(|u| u.trim().is_empty());
+    let status = check_status(&ai_settings_for(&state, base_url)).await;
+    if is_saved {
+        publish_status(&app, &status);
+    }
+    Ok(status)
 }
 
 #[tauri::command]
-pub async fn ai_models(state: State<'_, AppState>) -> Result<Vec<ModelInfo>, AiError> {
-    let cfg = state.ai_settings();
+pub async fn ai_models(state: State<'_, AppState>, base_url: Option<String>) -> Result<Vec<ModelInfo>, AiError> {
+    let cfg = ai_settings_for(&state, base_url);
     provider_for(&cfg)?.list_models().await
 }
 
 #[tauri::command]
-pub async fn ai_model_caps(state: State<'_, AppState>, model: String) -> Result<ModelCaps, AiError> {
-    let model = model.trim().to_string();
-    if model.is_empty() {
-        return Err(AiError::new(ErrorKind::ModelMissing, "no model given"));
-    }
-    let cfg = state.ai_settings();
+pub async fn ai_model_caps(state: State<'_, AppState>, model: String, base_url: Option<String>) -> Result<ModelCaps, AiError> {
+    let model = clean_model_name(&model)?;
+    let cfg = ai_settings_for(&state, base_url);
     provider_for(&cfg)?.model_caps(&model).await
+}
+
+/// Events of a model download.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum PullEvent {
+    Progress(PullProgress),
+    Done { model: String },
+    Error { kind: ErrorKind, message: String },
+}
+
+/// Progress updates more often than this are dropped (Ollama sends many per second); phase changes and
+/// the final line always go through.
+const PULL_PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Downloads a model (`/api/pull`). Events end with exactly one `done` or `error`; starting another download
+/// cancels the running one.
+#[tauri::command]
+pub fn ai_pull_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model: String,
+    base_url: Option<String>,
+    on_event: Channel<PullEvent>,
+) -> Result<(), AiError> {
+    let model = clean_model_name(&model)?;
+    let cfg = ai_settings_for(&state, base_url);
+    let provider = provider_for(&cfg)?;
+    let chat = state.chat.clone();
+    let (id, token) = state.pull.begin();
+    tauri::async_runtime::spawn(async move {
+        let send = |ev: PullEvent| {
+            if let Err(e) = on_event.send(ev) {
+                eprintln!("[aura] pull: channel send failed: {e}");
+            }
+        };
+        let mut last: Option<(PullPhase, Instant)> = None;
+        let result = provider
+            .pull(&model, &token, &mut |p| {
+                let now = Instant::now();
+                let due = match last {
+                    Some((phase, at)) => phase != p.phase || now.duration_since(at) >= PULL_PROGRESS_INTERVAL,
+                    None => true,
+                };
+                if due || p.phase == PullPhase::Success {
+                    last = Some((p.phase, now));
+                    send(PullEvent::Progress(p));
+                }
+            })
+            .await;
+        match result {
+            Ok(()) => {
+                eprintln!("[aura] pull: {model} installed");
+                chat.forget_all_caps();
+                send(PullEvent::Done { model });
+            }
+            Err(e) => send(PullEvent::Error { kind: e.kind, message: e.message }),
+        }
+        app.state::<AppState>().pull.finish(id);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn ai_pull_cancel(state: State<'_, AppState>) {
+    state.pull.cancel();
+}
+
+/// Personality test with the saved settings (docs/AI_PROVIDERS.md). Events end with exactly one `done` or
+/// `error`; nothing is added to the conversation.
+#[tauri::command]
+pub fn ai_test_model(app: AppHandle, state: State<'_, AppState>, on_event: Channel<ProbeEvent>) -> Result<(), AiError> {
+    let cfg = state.ai_settings();
+    let provider = provider_for(&cfg)?;
+    let chat = state.chat.clone();
+    let (id, token) = state.probe.begin();
+    tauri::async_runtime::spawn(async move {
+        let emit = move |ev: ProbeEvent| {
+            if let Err(e) = on_event.send(ev) {
+                eprintln!("[aura] probe: channel send failed: {e}");
+            }
+        };
+        if let Some(model) = crate::probe::run(&chat, &provider, &cfg, local_clock().local, token, &emit).await {
+            crate::remember_model(&app, model);
+        }
+        app.state::<AppState>().probe.finish(id);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn ai_test_cancel(state: State<'_, AppState>) {
+    state.probe.cancel();
+}
+
+// ───────────────────────────── settings window ─────────────────────────────
+
+#[tauri::command]
+pub fn settings_get(state: State<'_, AppState>) -> Settings {
+    state.settings_snapshot()
+}
+
+/// Applies a patch from the settings window and returns the saved (sanitized) settings.
+#[tauri::command]
+pub fn settings_set(app: AppHandle, state: State<'_, AppState>, patch: SettingsPatch) -> Result<Settings, String> {
+    let changes = state.update_settings(|s| s.apply(patch)).ok_or("settings are unavailable")?;
+    let saved = state.settings_snapshot();
+    if !changes.any {
+        return Ok(saved);
+    }
+    crate::emit_settings(&app);
+    if changes.connection {
+        let cfg = saved.ai.clone();
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let status = check_status(&cfg).await;
+            publish_status(&app2, &status);
+        });
+    }
+    if changes.first_run_completed {
+        // Aura shows herself and says her first hello.
+        crate::show_aura(&app);
+        log_err("first hello event", app.emit_to(MAIN_WINDOW, events::EVENT_FIRST_HELLO, ()));
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn settings_open(app: AppHandle) {
+    crate::open_settings(&app);
+}
+
+/// Opens one of a few fixed web pages in the default browser (never an arbitrary URL from the webview).
+#[tauri::command]
+pub fn open_external(target: String) -> Result<(), String> {
+    let url = match target.as_str() {
+        "ollama_download" => "https://ollama.com/download",
+        "ollama_models" => "https://ollama.com/search",
+        _ => return Err(format!("unknown link: {target}")),
+    };
+    tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
 }

@@ -7,6 +7,12 @@ pub const EVENT_SCALE: &str = "aura://scale";
 pub const EVENT_VISIBILITY: &str = "aura://visibility";
 /// Open the chat box (global shortcut / tray). No payload.
 pub const EVENT_OPEN_CHAT: &str = "aura://open-chat";
+/// Settings were changed (settings window, auto-picked model). Payload: the whole `Settings`. To all windows.
+pub const EVENT_SETTINGS_CHANGED: &str = "aura://settings-changed";
+/// The Ollama status changed (reachable, version, address or model). Payload: `AiStatus`. To all windows.
+pub const EVENT_AI_STATUS: &str = "aura://ai-status";
+/// First-run setup finished: Aura says her first hello (wave). Main window only. No payload.
+pub const EVENT_FIRST_HELLO: &str = "aura://first-hello";
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct CursorPayload {
