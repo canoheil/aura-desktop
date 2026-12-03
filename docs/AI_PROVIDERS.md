@@ -90,6 +90,7 @@ Ollama هر دو رو داره (`/api/chat` و `/v1/chat/completions`). چون �
 
 - **استریم NDJSON هست، نه SSE.** خط‌به‌خط خونده می‌شه و آخرین شیء `"done": true` داره، به‌اضافه آمار (`prompt_eval_count`، `eval_count`).
 - **`tool_calls` در `message.tool_calls` میاد** و `arguments` یه **شیء JSON** هست، نه رشته (برخلاف OpenAI). نتیجه ابزار با `role: "tool"` (و `tool_name`) برگردونده می‌شه.
+- **Thinking پیش‌فرض خاموشه** و `think: false` همیشه صریح فرستاده می‌شه، چون Ollama برای مدل‌های thinking-دار (مثل Gemma 4) وقتی `think` فرستاده نشه خودش روشنش می‌کنه. جواب‌های ۱ تا ۳ جمله‌ای Aura از استدلال سودی نمی‌برن ولی چند ثانیه تأخیر می‌خورن. اگه کاربر روشنش کنه، فقط وقتی فرستاده می‌شه که `/api/show` قابلیت `thinking` رو گزارش کنه (وگرنه Ollama خطای 400 می‌ده).
 - **Thinking:** اگه مدل نتونه thinking رو خاموش کنه (`/api/show` → `thinking.values` شامل `false` نباشه)، محتوای `message.thinking` **هیچ‌وقت نمایش داده نمی‌شه**. فقط رویداد `thinking` فرستاده می‌شه تا Aura انیمیشن `thinking` رو نشون بده.
 - **ابزارها** فقط وقتی فرستاده می‌شن که `capabilities` شامل `tools` باشه.
 - **`num_ctx`** اگه از `context_length` مدل بیشتر باشه، به همون اندازه محدود می‌شه.

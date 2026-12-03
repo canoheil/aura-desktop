@@ -137,6 +137,14 @@ pub fn effective_num_ctx(configured: u32, model_max: Option<u32>) -> u32 {
     }
 }
 
+/// Thinking is off unless the user turned it on AND the model reports the `thinking` capability: always
+/// sent explicitly, because Ollama turns it ON by default for thinking-capable models when `think` is
+/// omitted, and answers 400 ("does not support thinking") when it is true for a model without it. A
+/// companion's 1-3 sentence replies gain nothing from reasoning, but it costs seconds of latency.
+pub fn effective_think(requested: bool, caps: Option<&ModelCaps>) -> bool {
+    requested && caps.is_some_and(|c| c.capabilities.iter().any(|x| x == "thinking"))
+}
+
 fn soft_limit(limits: ReplyLimits) -> SoftLimit {
     SoftLimit {
         max_sentences: if limits.soft_sentences == 0 { usize::MAX } else { limits.soft_sentences as usize },
@@ -370,18 +378,18 @@ impl ChatService {
 
         // ── caps → context size ──
         let caps_key = format!("{}|{model}", normalize_base_url(&cfg.base_url));
-        let context_length = match or_cancel(&cancel, self.caps_for(provider, &caps_key, &model)).await {
-            Ok(c) => c.context_length,
+        let caps = match or_cancel(&cancel, self.caps_for(provider, &caps_key, &model)).await {
+            Ok(c) => Some(c),
             Err(e) if matches!(e.kind, ErrorKind::Unreachable | ErrorKind::ModelMissing | ErrorKind::Cancelled) => {
                 emit(error_event(&e));
                 return outcome;
             }
             Err(e) => {
-                eprintln!("[aura] chat: no caps for {model} ({e}); using configured num_ctx");
+                eprintln!("[aura] chat: no caps for {model} ({e}); using configured num_ctx, no thinking");
                 None
             }
         };
-        let num_ctx = effective_num_ctx(cfg.num_ctx, context_length);
+        let num_ctx = effective_num_ctx(cfg.num_ctx, caps.as_ref().and_then(|c| c.context_length));
         let compact = num_ctx < persona::STANDARD_CTX;
         let limits = match persona::detect_reply_mode(&text) {
             ReplyMode::Chat => cfg.reply.chat,
@@ -399,7 +407,7 @@ impl ChatService {
             temperature: cfg.temperature,
             num_predict: limits.num_predict,
             keep_alive: cfg.keep_alive.clone(),
-            think: cfg.think,
+            think: effective_think(cfg.think, caps.as_ref()),
         };
 
         let message_id = self.next_id("a", clock.ts_ms);
@@ -510,6 +518,17 @@ mod tests {
         assert_eq!(effective_num_ctx(8192, Some(4096)), 4096);
         assert_eq!(effective_num_ctx(8192, None), 8192);
         assert_eq!(effective_num_ctx(8192, Some(1024)), 1024);
+    }
+
+    #[test]
+    fn thinking_only_when_requested_and_supported() {
+        let caps = |c: &[&str]| ModelCaps { capabilities: c.iter().map(|s| s.to_string()).collect(), context_length: None };
+        let gemma4 = caps(&["completion", "vision", "tools", "thinking"]);
+        let gemma3 = caps(&["completion", "vision"]);
+        assert!(!effective_think(false, Some(&gemma4))); // the default: off, even for a thinking model
+        assert!(effective_think(true, Some(&gemma4)));
+        assert!(!effective_think(true, Some(&gemma3))); // would be a 400 from Ollama
+        assert!(!effective_think(true, None)); // caps unknown: play safe
     }
 
     #[test]
