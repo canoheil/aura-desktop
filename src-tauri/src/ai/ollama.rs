@@ -679,7 +679,7 @@ mod tests {
         ]))
         .await;
         let (r, got) = collect(&base, None).await;
-        assert_eq!(r.unwrap(), StreamEnd { reason: EndReason::Stop, usage: Some(Usage { prompt: 12, completion: 3 }) });
+        assert_eq!(r.unwrap(), StreamEnd { reason: EndReason::Stop, usage: Some(Usage { prompt: 12, completion: 3, cached: None }) });
         assert_eq!(got, vec![Piece::Content("سلام".into()), Piece::Thinking, Piece::Content(" دنیا".into())]);
         let req = seen.lock().unwrap().clone();
         assert!(req.starts_with("POST /api/chat "), "{req}");

@@ -13,6 +13,9 @@ pub const EVENT_SETTINGS_CHANGED: &str = "aura://settings-changed";
 pub const EVENT_AI_STATUS: &str = "aura://ai-status";
 /// First-run setup finished: Aura says her first hello (wave). Main window only. No payload.
 pub const EVENT_FIRST_HELLO: &str = "aura://first-hello";
+/// Aura's mood changed (a reply's feeling, fading after ~10 min, sleepy at night). Payload: "neutral" |
+/// "happy" | "sad" | "annoyed" | "sleepy". Main window only.
+pub const EVENT_MOOD: &str = "aura://mood";
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct CursorPayload {

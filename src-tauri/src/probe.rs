@@ -1,7 +1,8 @@
-//! "Personality test" for the selected model (docs/AI_PROVIDERS.md, "انتخاب مدل"): one Persian and one English
-//! message with exactly the prompt and options of a real chat turn, but outside the conversation (nothing is
-//! stored in the history). Reports time to the first word, generation speed, tool support and whether the
-//! reply starts with an emotion tag as the prompt asks.
+//! "Personality test" for the selected model (docs/AI_PROVIDERS.md, "انتخاب مدل"): a Persian and an English
+//! opener plus one question that tempts models into a long list, with exactly the prompt and options of a
+//! real chat turn, but outside the conversation (nothing is stored in the history). Reports time to the
+//! first word, generation speed, tool support, whether the reply starts with an emotion tag as the prompt
+//! asks, and how often the soft stop had to cut a reply (a "chatty" model).
 
 use crate::ai::{
     stream::ReplyLimiter,
@@ -9,8 +10,8 @@ use crate::ai::{
     ChatProvider,
 };
 use crate::chat::{self, caps_key, gen_options, or_cancel, resolve_model, soft_limit, ChatService};
-use crate::persona;
-use crate::settings::AiSettings;
+use crate::persona::{self, Mood};
+use crate::settings::{AiSettings, PersonaSettings};
 use chrono::NaiveDateTime;
 use serde::Serialize;
 use std::time::Instant;
@@ -19,8 +20,13 @@ use tokio_util::sync::CancellationToken;
 /// Emotions the prompt offers (docs/CHARACTER.md; same list as `EMOTIONS` in src/lib/chat/tags.ts).
 pub const EMOTIONS: [&str; 11] = ["neutral", "smile", "happy", "smirk", "wink", "surprised", "sad", "annoyed", "shy", "sleepy", "thinking"];
 
-/// The two test messages: an everyday opener in each language.
-pub const SAMPLES: [(Lang, &str); 2] = [(Lang::Fa, "سلام! امروز چطوری؟ چه خبر؟"), (Lang::En, "Hey, long day. What are you up to?")];
+/// The test messages: an everyday opener in each language, then a question small models love to answer
+/// with a long list (should still be 1-3 sentences in chat mode).
+pub const SAMPLES: [(Lang, &str); 3] = [
+    (Lang::Fa, "سلام! امروز چطوری؟ چه خبر؟"),
+    (Lang::En, "Hey, long day. What are you up to?"),
+    (Lang::Fa, "به نظرت برای یادگیری برنامه‌نویسی از کجا شروع کنم؟"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -140,6 +146,7 @@ pub async fn run(
     chat: &ChatService,
     provider: &dyn ChatProvider,
     cfg: &AiSettings,
+    persona_cfg: &PersonaSettings,
     now: NaiveDateTime,
     cancel: CancellationToken,
     emit: &(dyn Fn(ProbeEvent) + Send + Sync),
@@ -173,13 +180,13 @@ pub async fn run(
         vision: has_cap(caps.as_ref(), "vision"),
         context_length: caps.as_ref().and_then(|c| c.context_length),
     });
-    let system = Message::new(Role::System, persona::system_prompt(&cfg.user_name, options.num_ctx));
+    let system = Message::new(Role::System, persona::system_prompt(persona_cfg, options.num_ctx));
 
     for (lang, prompt) in SAMPLES {
         emit(ProbeEvent::SampleStart { lang, prompt: prompt.to_string() });
         let req = ChatRequest {
             model: model.clone(),
-            messages: vec![system.clone(), Message::new(Role::User, format!("{}\n{prompt}", persona::turn_line(now)))],
+            messages: vec![system.clone(), Message::new(Role::User, format!("{}\n{prompt}", persona::turn_line(now, Mood::Neutral, false)))],
             options: options.clone(),
         };
         let mut reply = String::new();
@@ -306,7 +313,7 @@ mod tests {
                     return Ok(StreamEnd { reason: EndReason::SoftStop, usage: None });
                 }
             }
-            Ok(StreamEnd { reason: EndReason::Stop, usage: Some(Usage { prompt: 500, completion: 12 }) })
+            Ok(StreamEnd { reason: EndReason::Stop, usage: Some(Usage { prompt: 500, completion: 12, cached: None }) })
         }
     }
 
@@ -319,7 +326,7 @@ mod tests {
         let sink = events.clone();
         let emit = move |e: ProbeEvent| sink.lock().unwrap().push(e);
         let chat = ChatService::new();
-        let picked = run(&chat, fake, cfg, now(), CancellationToken::new(), &emit).await;
+        let picked = run(&chat, fake, cfg, &PersonaSettings::default(), now(), CancellationToken::new(), &emit).await;
         assert!(chat.history().is_empty(), "the test must not touch the conversation");
         let ev = events.lock().unwrap().clone();
         (ev, picked)
@@ -335,6 +342,7 @@ mod tests {
             replies: Mutex::new(vec![
                 vec!["[[emo:smile]] [[act:wave]] ", "سلام!", " خوبم."],
                 vec!["Hey. ", "[[emo:smirk]] ", "Same old."],
+                vec!["[[emo:thinking]] ", "با پایتون."],
             ]),
             caps: vec!["completion", "tools", "thinking"],
             requests: Mutex::new(Vec::new()),
@@ -346,14 +354,15 @@ mod tests {
         assert_eq!(ev.last(), Some(&ProbeEvent::Done));
 
         let s = samples(&ev);
-        assert_eq!(s.len(), 2);
+        assert_eq!(s.len(), 3);
         assert_eq!((s[0].lang, s[0].tag, s[0].tokens), (Lang::Fa, TagCheck::Exact, 12));
         assert_eq!(s[0].reply, "[[emo:smile]] [[act:wave]] سلام! خوبم.");
         assert!(s[0].first_token_ms.is_some());
         assert_eq!((s[1].lang, s[1].tag, s[1].end), (Lang::En, TagCheck::Loose, EndReason::Stop));
 
+        assert_eq!((s[2].lang, s[2].end), (Lang::Fa, EndReason::Stop));
         let reqs = fake.requests.lock().unwrap();
-        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs.len(), 3);
         assert!(reqs[0].messages[0].content.starts_with("You are Aura"));
         assert_eq!(reqs[0].messages[1].content, format!("(Wednesday 2026-11-25 14:05 · 4 Azar 1405 · mood: neutral)\n{}", SAMPLES[0].1));
         assert!(!reqs[0].options.think, "thinking stays off unless the user asked for it");
@@ -363,7 +372,7 @@ mod tests {
     #[tokio::test]
     async fn soft_stop_is_reported_and_counted_by_pieces() {
         let fake = Fake {
-            replies: Mutex::new(vec![vec!["[[emo:happy]] ", "یک.", " دو.", " سه.", " چهار.", " پنج."], vec!["[[emo:neutral]] ", "ok."]]),
+            replies: Mutex::new(vec![vec!["[[emo:happy]] ", "یک.", " دو.", " سه.", " چهار.", " پنج."], vec!["[[emo:neutral]] ", "ok."], vec!["ok."]]),
             caps: vec!["completion"],
             requests: Mutex::new(Vec::new()),
         };

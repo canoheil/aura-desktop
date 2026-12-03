@@ -60,8 +60,12 @@ pub enum Flow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
+    /// `prompt_eval_count`: prompt tokens (newer Ollama: including the reused KV-cache prefix).
     pub prompt: u32,
     pub completion: u32,
+    /// `prompt_eval_cached_count`: prompt tokens reused from the KV cache (missing on older Ollama).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached: Option<u32>,
 }
 
 /// Why a reply ended.
@@ -94,6 +98,8 @@ pub enum ErrorKind {
     ModelMissing,
     /// The prompt didn't fit `num_ctx` (only surfaces if the automatic retry also failed).
     TooLong,
+    /// The user's message alone is more than half the room for the conversation: not sent at all.
+    InputTooLong,
     /// No data for `timeout_secs`.
     Timeout,
     /// Any other server-side failure (500, out of memory, bad response...).
@@ -198,13 +204,17 @@ mod tests {
         let ev = ChatEvent::Start { message_id: "m1".into(), model: "gemma4:e2b".into() };
         assert_eq!(serde_json::to_value(ev).unwrap(), json!({"type":"start","messageId":"m1","model":"gemma4:e2b"}));
         assert_eq!(serde_json::to_value(ChatEvent::Thinking).unwrap(), json!({"type":"thinking"}));
-        let ev = ChatEvent::Done { reason: EndReason::SoftStop, usage: Some(Usage { prompt: 10, completion: 5 }) };
+        let ev = ChatEvent::Done { reason: EndReason::SoftStop, usage: Some(Usage { prompt: 10, completion: 5, cached: None }) };
         assert_eq!(
             serde_json::to_value(ev).unwrap(),
             json!({"type":"done","reason":"soft_stop","usage":{"prompt":10,"completion":5}})
         );
         let ev = ChatEvent::Error { kind: ErrorKind::ModelMissing, message: "x".into() };
         assert_eq!(serde_json::to_value(ev).unwrap(), json!({"type":"error","kind":"model_missing","message":"x"}));
+        let ev = ChatEvent::Done { reason: EndReason::Stop, usage: Some(Usage { prompt: 10, completion: 5, cached: Some(8) }) };
+        assert_eq!(serde_json::to_value(ev).unwrap()["usage"], json!({"prompt":10,"completion":5,"cached":8}));
+        let ev = ChatEvent::Error { kind: ErrorKind::InputTooLong, message: "x".into() };
+        assert_eq!(serde_json::to_value(ev).unwrap()["kind"], "input_too_long");
         let ev = ChatEvent::HistoryTrimmed { dropped: 4 };
         assert_eq!(serde_json::to_value(ev).unwrap(), json!({"type":"history_trimmed","dropped":4}));
     }

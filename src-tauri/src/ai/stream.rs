@@ -65,6 +65,8 @@ struct RawChunk {
     #[serde(default)]
     eval_count: Option<u32>,
     #[serde(default)]
+    prompt_eval_cached_count: Option<u32>,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -104,7 +106,7 @@ pub fn parse_chat_line(line: &str) -> Result<ParsedLine, String> {
         };
         let usage = match (raw.prompt_eval_count, raw.eval_count) {
             (None, None) => None,
-            (p, c) => Some(Usage { prompt: p.unwrap_or(0), completion: c.unwrap_or(0) }),
+            (p, c) => Some(Usage { prompt: p.unwrap_or(0), completion: c.unwrap_or(0), cached: raw.prompt_eval_cached_count }),
         };
         (reason, usage)
     });
@@ -406,13 +408,20 @@ mod tests {
         let line = r#"{"model":"m","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","total_duration":1,"prompt_eval_count":431,"eval_count":28}"#;
         let p = parse_chat_line(line).unwrap();
         assert!(p.pieces.is_empty());
-        assert_eq!(p.done, Some((EndReason::Stop, Some(Usage { prompt: 431, completion: 28 }))));
+        assert_eq!(p.done, Some((EndReason::Stop, Some(Usage { prompt: 431, completion: 28, cached: None }))));
+    }
+
+    #[test]
+    fn reads_the_kv_cache_count_when_present() {
+        let line = r#"{"done":true,"done_reason":"stop","prompt_eval_count":900,"prompt_eval_cached_count":850,"eval_count":20}"#;
+        let p = parse_chat_line(line).unwrap();
+        assert_eq!(p.done, Some((EndReason::Stop, Some(Usage { prompt: 900, completion: 20, cached: Some(850) }))));
     }
 
     #[test]
     fn length_done_reason_maps_to_length() {
         let p = parse_chat_line(r#"{"done":true,"done_reason":"length","eval_count":200}"#).unwrap();
-        assert_eq!(p.done, Some((EndReason::Length, Some(Usage { prompt: 0, completion: 200 }))));
+        assert_eq!(p.done, Some((EndReason::Length, Some(Usage { prompt: 0, completion: 200, cached: None }))));
         let p = parse_chat_line(r#"{"done":true,"done_reason":"load"}"#).unwrap();
         assert_eq!(p.done, Some((EndReason::Stop, None)));
     }

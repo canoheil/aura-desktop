@@ -18,6 +18,7 @@ pub struct Settings {
     /// Window top-left in physical px. `None` = bottom-right of the primary monitor.
     pub position: Option<SavedPosition>,
     pub ai: AiSettings,
+    pub persona: PersonaSettings,
     /// The first-run setup (find Ollama, pick or download a model) was finished or skipped. Until then the
     /// settings window opens in setup mode at startup.
     pub first_run_done: bool,
@@ -29,6 +30,7 @@ pub struct Settings {
 #[serde(default, rename_all = "camelCase")]
 pub struct SettingsPatch {
     pub ai: Option<AiSettings>,
+    pub persona: Option<PersonaSettings>,
     pub first_run_done: Option<bool>,
 }
 
@@ -58,9 +60,23 @@ pub struct AiSettings {
     pub reply: ReplySettings,
     /// Max silence while waiting for Ollama (the first request after loading a model is slow).
     pub timeout_secs: u32,
-    /// What Aura calls the user (empty = no name yet).
+    /// Read from files written before the persona tab existed, then moved to `persona.user_name`.
+    #[serde(skip_serializing)]
     pub user_name: String,
 }
+
+/// Settings tab "شخصیت" (docs/CHARACTER.md, block `custom`). The prompt itself is fixed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PersonaSettings {
+    /// What Aura calls the user (empty = no name yet).
+    pub user_name: String,
+    /// The user's own notes, appended to the system prompt (empty = none).
+    pub notes: String,
+}
+
+pub const MAX_USER_NAME_CHARS: usize = 40;
+pub const MAX_NOTES_CHARS: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -119,6 +135,25 @@ fn clean_text(s: &str, max_chars: usize) -> String {
     s.trim().chars().filter(|c| !c.is_control()).take(max_chars).collect()
 }
 
+/// Like `clean_text`, but keeps line breaks (CRLF → LF, at most one empty line in a row).
+fn clean_multiline(s: &str, max_chars: usize) -> String {
+    let lines: Vec<String> = s.replace("\r\n", "\n").split('\n').map(|l| l.chars().filter(|c| !c.is_control()).collect::<String>().trim_end().to_string()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for l in lines {
+        if l.is_empty() && out.last().is_some_and(|p| p.is_empty()) {
+            continue;
+        }
+        out.push(l);
+    }
+    out.join("\n").trim().chars().take(max_chars).collect::<String>().trim_end().to_string()
+}
+
+impl PersonaSettings {
+    pub fn sanitized(self) -> Self {
+        Self { user_name: clean_text(&self.user_name, MAX_USER_NAME_CHARS), notes: clean_multiline(&self.notes, MAX_NOTES_CHARS) }
+    }
+}
+
 impl ReplyLimits {
     /// `soft_sentences == 0` means "no sentence limit".
     fn sanitized(self) -> Self {
@@ -149,7 +184,7 @@ impl AiSettings {
         self.temperature = if self.temperature.is_finite() { self.temperature.clamp(0.0, 2.0) } else { DEFAULT_TEMPERATURE };
         self.reply = ReplySettings { chat: self.reply.chat.sanitized(), detail: self.reply.detail.sanitized() };
         self.timeout_secs = self.timeout_secs.clamp(10, 900);
-        self.user_name = clean_text(&self.user_name, 40);
+        self.user_name = clean_text(&self.user_name, MAX_USER_NAME_CHARS);
         self
     }
 }
@@ -162,7 +197,15 @@ pub struct SavedPosition {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { version: SETTINGS_VERSION, scale: 1.0, always_on_top: true, position: None, ai: AiSettings::default(), first_run_done: false }
+        Self {
+            version: SETTINGS_VERSION,
+            scale: 1.0,
+            always_on_top: true,
+            position: None,
+            ai: AiSettings::default(),
+            persona: PersonaSettings::default(),
+            first_run_done: false,
+        }
     }
 }
 
@@ -171,6 +214,12 @@ impl Settings {
     pub fn sanitized(mut self) -> Self {
         self.scale = if self.scale.is_finite() { self.scale.clamp(MIN_SCALE, MAX_SCALE) } else { 1.0 };
         self.ai = self.ai.sanitized();
+        // The name used to live in the AI settings.
+        let old_name = std::mem::take(&mut self.ai.user_name);
+        if self.persona.user_name.trim().is_empty() {
+            self.persona.user_name = old_name;
+        }
+        self.persona = self.persona.sanitized();
         // Files from before the setup screen existed: a chosen model means Aura was already set up.
         if !self.ai.model.is_empty() {
             self.first_run_done = true;
@@ -184,6 +233,9 @@ impl Settings {
         let before = self.clone();
         if let Some(ai) = patch.ai {
             self.ai = ai;
+        }
+        if let Some(persona) = patch.persona {
+            self.persona = persona;
         }
         if let Some(done) = patch.first_run_done {
             self.first_run_done = done;
@@ -305,7 +357,9 @@ mod tests {
                 "temperature":9,"timeoutSecs":0,"userName":"  Sara  ","reply":{"chat":{"softChars":1,"numPredict":999999}}}}"#,
         )
         .unwrap();
-        let ai = s.sanitized().ai;
+        let s = s.sanitized();
+        assert_eq!(s.persona.user_name, "Sara", "moved from the AI settings");
+        let ai = s.ai;
         assert_eq!(ai.provider, "ollama");
         assert_eq!(ai.base_url, AiSettings::default().base_url);
         assert_eq!(ai.model, "gemma4:e4b");
@@ -313,7 +367,7 @@ mod tests {
         assert_eq!(ai.keep_alive, "30m");
         assert!((ai.temperature - 2.0).abs() < f32::EPSILON);
         assert_eq!(ai.timeout_secs, 10);
-        assert_eq!(ai.user_name, "Sara");
+        assert_eq!(ai.user_name, "");
         assert_eq!(ai.reply.chat.soft_chars, 40);
         assert_eq!(ai.reply.chat.num_predict, 8192);
         assert_eq!(ai.reply.chat.soft_sentences, 3, "missing fields keep their defaults");
@@ -339,20 +393,38 @@ mod tests {
         let mut s = Settings { scale: 1.25, position: Some(SavedPosition { x: 5, y: 6 }), ..Settings::default() };
         assert_eq!(s.apply(SettingsPatch::default()), Changes::default());
 
-        let ai = AiSettings { user_name: "  Sara ".into(), ..s.ai.clone() };
-        let c = s.apply(SettingsPatch { ai: Some(ai), first_run_done: None });
+        let ai = AiSettings { temperature: 0.5, ..s.ai.clone() };
+        let c = s.apply(SettingsPatch { ai: Some(ai), ..SettingsPatch::default() });
         assert_eq!(c, Changes { any: true, connection: false, first_run_completed: false });
-        assert_eq!(s.ai.user_name, "Sara");
+
+        let persona = PersonaSettings { user_name: "  Sara ".into(), notes: "a\r\n\r\n\r\nb\u{7}  ".into() };
+        let c = s.apply(SettingsPatch { persona: Some(persona), ..SettingsPatch::default() });
+        assert_eq!(c, Changes { any: true, connection: false, first_run_completed: false });
+        assert_eq!(s.persona, PersonaSettings { user_name: "Sara".into(), notes: "a\n\nb".into() });
 
         let ai = AiSettings { model: "gemma4:e4b".into(), num_ctx: 1, ..s.ai.clone() };
-        let c = s.apply(SettingsPatch { ai: Some(ai), first_run_done: Some(true) });
+        let c = s.apply(SettingsPatch { ai: Some(ai), persona: None, first_run_done: Some(true) });
         assert_eq!(c, Changes { any: true, connection: true, first_run_completed: true });
         assert_eq!(s.ai.num_ctx, 2048, "patches are sanitized");
         // Window state is never touched by the settings window.
         assert_eq!((s.scale, s.position), (1.25, Some(SavedPosition { x: 5, y: 6 })));
 
-        let c = s.apply(SettingsPatch { ai: None, first_run_done: Some(true) });
+        let c = s.apply(SettingsPatch { first_run_done: Some(true), ..SettingsPatch::default() });
         assert_eq!(c, Changes::default());
+    }
+
+    #[test]
+    fn persona_notes_are_capped_and_the_name_is_not_written_twice() {
+        let notes = "ب".repeat(MAX_NOTES_CHARS + 50);
+        let p = PersonaSettings { user_name: "x".repeat(99), notes }.sanitized();
+        assert_eq!((p.user_name.chars().count(), p.notes.chars().count()), (MAX_USER_NAME_CHARS, MAX_NOTES_CHARS));
+        let s = Settings { persona: PersonaSettings { user_name: "Sara".into(), notes: String::new() }, ..Settings::default() };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["persona"]["userName"], "Sara");
+        assert!(v["ai"].get("userName").is_none());
+        // an old name never overrides a set one
+        let s: Settings = serde_json::from_str(r#"{"ai":{"userName":"Old"},"persona":{"userName":"New"}}"#).unwrap();
+        assert_eq!(s.sanitized().persona.user_name, "New");
     }
 
     #[test]

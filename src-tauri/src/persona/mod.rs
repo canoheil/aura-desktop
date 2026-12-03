@@ -2,13 +2,17 @@
 //!
 //! The prompt text lives in docs/CHARACTER.md (```` ```text prompt:<name> ```` fences) and is compiled in
 //! from there, so the documented prompt, the token counter in tools/prompt_budget and the app can never
-//! drift apart. Phase 2 uses `core`, `extended` (num_ctx ≥ 8192) and `turn`; `memory` comes in phase 4.
+//! drift apart. Blocks: `core`, `extended` (num_ctx ≥ 8192), `custom` (the user's own notes, settings tab
+//! "شخصیت") and `turn`; `memory` comes in phase 4.
 //! There is no affection/level system: Aura is the same companion from the first message.
 
+mod mood;
 mod reply_mode;
 
+pub use mood::{Mood, MoodTracker};
 pub use reply_mode::{detect_reply_mode, ReplyMode};
 
+use crate::settings::PersonaSettings;
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use std::sync::OnceLock;
 
@@ -20,6 +24,7 @@ pub const STANDARD_CTX: u32 = 8192;
 struct Blocks {
     core: String,
     extended: String,
+    custom: String,
     turn: String,
 }
 
@@ -51,6 +56,7 @@ fn blocks() -> &'static Blocks {
         Blocks {
             core: get("core"),
             extended: get("extended"),
+            custom: get("custom"),
             turn: get("turn"),
         }
     })
@@ -64,15 +70,20 @@ fn fill(template: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
-/// The system message. Stable across turns (only `num_ctx` and the name change it), so Ollama's KV cache
-/// can reuse it.
-pub fn system_prompt(user_name: &str, num_ctx: u32) -> String {
+/// The system message. Stable across turns (only `num_ctx` and the persona settings change it), so
+/// Ollama's KV cache can reuse it.
+pub fn system_prompt(persona: &PersonaSettings, num_ctx: u32) -> String {
     let b = blocks();
-    let name = user_name.trim();
+    let name = persona.user_name.trim();
     let name = if name.is_empty() { "the user" } else { name };
     let mut parts = vec![fill(&b.core, &[("user_name", name)])];
     if num_ctx >= STANDARD_CTX && !b.extended.is_empty() {
         parts.push(fill(&b.extended, &[("user_name", name)]));
+    }
+    let notes = persona.notes.trim();
+    if !notes.is_empty() && !b.custom.is_empty() {
+        // `notes` last: a "{user_name}" typed by the user stays as typed.
+        parts.push(fill(&b.custom, &[("user_name", name)]).replace("{notes}", notes));
     }
     // Without a name the template reads "the user": make the possessive read naturally.
     parts.join("\n\n").replace("the user's desktop companion", "a desktop companion")
@@ -100,14 +111,23 @@ pub fn gregorian_to_jalali(gy: i32, gm: u32, gd: u32) -> (i32, u32, u32) {
     (jy as i32, jm as u32, jd as u32)
 }
 
-/// The `turn` block, prepended to the newest user message only (time changes every turn; keeping it out of
-/// the system prompt keeps the KV cache valid). Mood is fixed until phase 3.
-pub fn turn_line(now: NaiveDateTime) -> String {
+/// Added to the `turn` line when most recent replies ran into the soft stop (docs/ARCHITECTURE.md, "کنترل
+/// طول جواب", layer 5).
+pub const BRIEF_REMINDER: &str = "(be brief)";
+
+/// The `turn` block, prepended to the newest user message only (time and mood change every turn; keeping
+/// them out of the system prompt keeps the KV cache valid).
+pub fn turn_line(now: NaiveDateTime, mood: Mood, brief: bool) -> String {
     let (jy, jm, jd) = gregorian_to_jalali(now.year(), now.month(), now.day());
     let weekday = now.format("%A").to_string();
     let datetime = format!("{:04}-{:02}-{:02} {:02}:{:02}", now.year(), now.month(), now.day(), now.hour(), now.minute());
     let jalali = format!("{jd} {} {jy}", JALALI_MONTHS[(jm as usize).clamp(1, 12) - 1]);
-    fill(&blocks().turn, &[("weekday", weekday.as_str()), ("local_datetime", datetime.as_str()), ("jalali_date", jalali.as_str()), ("mood", "neutral")])
+    let line = fill(&blocks().turn, &[("weekday", weekday.as_str()), ("local_datetime", datetime.as_str()), ("jalali_date", jalali.as_str()), ("mood", mood.as_str())]);
+    if brief {
+        format!("{line} {BRIEF_REMINDER}")
+    } else {
+        line
+    }
 }
 
 #[cfg(test)]
@@ -115,17 +135,33 @@ mod tests {
     use super::*;
     use chrono::NaiveDate;
 
+    fn persona(name: &str) -> PersonaSettings {
+        PersonaSettings { user_name: name.into(), ..PersonaSettings::default() }
+    }
+
     #[test]
     fn all_prompt_blocks_exist_in_character_md() {
         let b = blocks();
         assert!(b.core.starts_with("You are Aura, {user_name}'s desktop companion"), "{}", b.core);
         assert!(b.extended.contains("Examples of your voice"));
+        assert!(b.custom.contains("{notes}"));
         assert!(b.turn.contains("{local_datetime}"));
     }
 
     #[test]
+    fn user_notes_come_last_and_only_when_set() {
+        let p = PersonaSettings { user_name: "Sara".into(), notes: "  Call me boss. Use {user_name} rarely.  ".into() };
+        let s = system_prompt(&p, 8192);
+        assert!(s.ends_with("Call me boss. Use {user_name} rarely."), "{s}");
+        assert!(s.contains("Notes from Sara"));
+        assert!(!system_prompt(&persona("Sara"), 8192).contains("Notes from"));
+        let blank = PersonaSettings { notes: " \n ".into(), ..persona("Sara") };
+        assert_eq!(system_prompt(&blank, 8192), system_prompt(&persona("Sara"), 8192));
+    }
+
+    #[test]
     fn aura_is_a_long_time_companion_from_the_first_message() {
-        let p = system_prompt("Sara", 8192);
+        let p = system_prompt(&persona("Sara"), 8192);
         assert!(p.contains("You've known Sara for a long time"));
         // no leftovers of the removed affection system
         for gone in ["Closeness", "[[aff", "only just met", "emotional distance"] {
@@ -135,7 +171,7 @@ mod tests {
 
     #[test]
     fn system_prompt_fills_every_placeholder() {
-        let p = system_prompt("Sara", 8192);
+        let p = system_prompt(&persona("Sara"), 8192);
         assert!(p.starts_with("You are Aura, Sara's desktop companion"));
         assert!(p.contains("Examples of your voice"));
         assert!(!p.contains('{'), "unfilled placeholder in:\n{p}");
@@ -143,11 +179,11 @@ mod tests {
 
     #[test]
     fn compact_prompt_drops_extended_below_8k_and_handles_no_name() {
-        let p = system_prompt("  ", 4096);
+        let p = system_prompt(&persona("  "), 4096);
         assert!(p.starts_with("You are Aura, a desktop companion"));
         assert!(p.contains("You've known the user for a long time"));
         assert!(!p.contains("Examples of your voice"));
-        assert!(p.len() < system_prompt("", 8192).len());
+        assert!(p.len() < system_prompt(&persona(""), 8192).len());
     }
 
     #[test]
@@ -162,7 +198,8 @@ mod tests {
     #[test]
     fn turn_line_has_both_calendars() {
         let now = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap().and_hms_opt(3, 7, 0).unwrap();
-        assert_eq!(turn_line(now), "(Wednesday 2026-11-25 03:07 · 4 Azar 1405 · mood: neutral)");
+        assert_eq!(turn_line(now, Mood::Neutral, false), "(Wednesday 2026-11-25 03:07 · 4 Azar 1405 · mood: neutral)");
+        assert_eq!(turn_line(now, Mood::Sleepy, true), "(Wednesday 2026-11-25 03:07 · 4 Azar 1405 · mood: sleepy) (be brief)");
     }
 
     #[test]

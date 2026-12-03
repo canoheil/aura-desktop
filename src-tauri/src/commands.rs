@@ -5,9 +5,10 @@ use crate::ai::{
     types::{AiError, ChatEvent, ErrorKind, ModelCaps, ModelInfo, PullPhase, PullProgress},
     ChatProvider,
 };
-use crate::chat::{Clock, HistoryEntry};
+use crate::chat::{Budget, Clock, HistoryView};
+use crate::persona::Mood;
 use crate::probe::ProbeEvent;
-use crate::settings::{AiSettings, Settings, SettingsPatch};
+use crate::settings::{AiSettings, PersonaSettings, Settings, SettingsPatch};
 use crate::{events, log_err, AppState, MAIN_WINDOW};
 use serde::Serialize;
 use std::time::{Duration, Instant};
@@ -57,7 +58,7 @@ fn ai_settings_for(state: &AppState, base_url: Option<String>) -> AiSettings {
     cfg
 }
 
-fn local_clock() -> Clock {
+pub(crate) fn local_clock() -> Clock {
     let now = chrono::Local::now();
     Clock { local: now.naive_local(), ts_ms: now.timestamp_millis() }
 }
@@ -69,7 +70,7 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, text: String, on_ev
     if text.trim().is_empty() {
         return Err("empty message".into());
     }
-    let cfg = state.ai_settings();
+    let conf = state.chat_config();
     let chat = state.chat.clone();
     let (turn_id, token) = chat.begin();
     tauri::async_runtime::spawn(async move {
@@ -78,9 +79,9 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, text: String, on_ev
                 eprintln!("[aura] chat: channel send failed: {e}");
             }
         };
-        match provider_for(&cfg) {
+        match provider_for(&conf.ai) {
             Ok(provider) => {
-                let outcome = chat.run_turn(&provider, &cfg, &text, local_clock(), token, &emit).await;
+                let outcome = chat.run_turn(&provider, &conf, &text, local_clock(), token, &emit).await;
                 if let Some(model) = outcome.resolved_model {
                     eprintln!("[aura] chat: using model {model}");
                     crate::remember_model(&app, model);
@@ -99,13 +100,39 @@ pub fn chat_cancel(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn history_list(state: State<'_, AppState>) -> Vec<HistoryEntry> {
-    state.chat.history()
+pub fn history_list(state: State<'_, AppState>) -> HistoryView {
+    state.chat.history_view()
 }
 
 #[tauri::command]
 pub fn history_clear(state: State<'_, AppState>) {
     state.chat.clear();
+}
+
+/// "شروع تازه": the conversation so far stays in the panel but is no longer sent to the model.
+#[tauri::command]
+pub fn history_fresh_start(state: State<'_, AppState>) {
+    state.chat.fresh_start();
+}
+
+/// Where the context goes, for the saved settings or (settings window) an unsaved `num_ctx` / persona.
+/// Never contacts Ollama.
+#[tauri::command]
+pub fn chat_budget(state: State<'_, AppState>, num_ctx: Option<u32>, persona: Option<PersonaSettings>) -> Budget {
+    let conf = state.chat_config();
+    let ai = match num_ctx {
+        Some(n) => AiSettings { num_ctx: n, ..conf.ai }.sanitized(),
+        None => conf.ai,
+    };
+    let persona = persona.map(PersonaSettings::sanitized).unwrap_or(conf.persona);
+    state.chat.budget(&ai, &persona, local_clock().local)
+}
+
+/// Aura's mood right now (changes are also pushed as `aura://mood`).
+#[tauri::command]
+pub fn mood_get(state: State<'_, AppState>) -> Mood {
+    let clock = local_clock();
+    state.chat.mood(clock.local, clock.ts_ms)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -245,8 +272,8 @@ pub fn ai_pull_cancel(state: State<'_, AppState>) {
 /// `error`; nothing is added to the conversation.
 #[tauri::command]
 pub fn ai_test_model(app: AppHandle, state: State<'_, AppState>, on_event: Channel<ProbeEvent>) -> Result<(), AiError> {
-    let cfg = state.ai_settings();
-    let provider = provider_for(&cfg)?;
+    let conf = state.chat_config();
+    let provider = provider_for(&conf.ai)?;
     let chat = state.chat.clone();
     let (id, token) = state.probe.begin();
     tauri::async_runtime::spawn(async move {
@@ -255,7 +282,7 @@ pub fn ai_test_model(app: AppHandle, state: State<'_, AppState>, on_event: Chann
                 eprintln!("[aura] probe: channel send failed: {e}");
             }
         };
-        if let Some(model) = crate::probe::run(&chat, &provider, &cfg, local_clock().local, token, &emit).await {
+        if let Some(model) = crate::probe::run(&chat, &provider, &conf.ai, &conf.persona, local_clock().local, token, &emit).await {
             crate::remember_model(&app, model);
         }
         app.state::<AppState>().probe.finish(id);

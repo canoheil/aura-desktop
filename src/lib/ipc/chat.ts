@@ -58,7 +58,7 @@ export async function chatCancel(): Promise<void> {
 
 export async function historyList(): Promise<HistoryEntry[]> {
   if (!isTauri) return mock.history();
-  return invoke<HistoryEntry[]>('history_list');
+  return (await invoke<{ entries: HistoryEntry[]; windowStart: number }>('history_list')).entries;
 }
 
 export async function historyClear(): Promise<void> {

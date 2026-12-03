@@ -4,6 +4,8 @@
 //! tray menu (show/hide, size, always-on-top, reset position, quit) and persisted settings.
 //! Phase 2: Ollama chat (streaming over an IPC channel), in-memory history, Ctrl+Alt+A to open the chat box;
 //! settings window (AI tab), first-run setup (find Ollama, pick or download a model) and the personality test.
+//! Phase 3: token calibration, context budget, "fresh start", long-message guard, mood, "be brief", persona
+//! tab (the user's own notes).
 
 mod ai;
 mod chat;
@@ -15,10 +17,13 @@ mod persona;
 mod probe;
 mod settings;
 mod tasks;
+mod tokens;
 mod tray;
 mod window;
 
-use settings::{AiSettings, SavedPosition, Settings, SCALES};
+use chat::ChatConfig;
+use persona::Mood;
+use settings::{SavedPosition, Settings, SCALES};
 use std::{
     fmt::Display,
     path::PathBuf,
@@ -59,6 +64,8 @@ pub struct AppState {
     probe: tasks::TaskSlot,
     /// Last known Ollama status, to emit `EVENT_AI_STATUS` only on changes.
     ai_status: Mutex<Option<commands::AiStatus>>,
+    /// Last mood sent to the main window, to emit `EVENT_MOOD` only on changes.
+    mood: Mutex<Option<Mood>>,
 }
 
 impl AppState {
@@ -69,8 +76,12 @@ impl AppState {
         Some(out)
     }
 
-    fn ai_settings(&self) -> AiSettings {
+    fn ai_settings(&self) -> settings::AiSettings {
         self.settings.lock().map(|s| s.ai.clone()).unwrap_or_default()
+    }
+
+    fn chat_config(&self) -> ChatConfig {
+        self.settings.lock().map(|s| ChatConfig { ai: s.ai.clone(), persona: s.persona.clone() }).unwrap_or_default()
     }
 
     fn settings_snapshot(&self) -> Settings {
@@ -268,6 +279,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         pull: tasks::TaskSlot::default(),
         probe: tasks::TaskSlot::default(),
         ai_status: Mutex::new(None),
+        mood: Mutex::new(None),
     });
 
     cursor::spawn(app.handle().clone());
@@ -298,6 +310,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 state.save_if_dirty();
+                publish_mood(&handle, &state);
             }
         }),
     );
@@ -306,6 +319,19 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         open_settings(app.handle());
     }
     Ok(())
+}
+
+/// Tells the main window when Aura's mood changed (replies, the 10-minute fade, night time).
+fn publish_mood(app: &AppHandle, state: &AppState) {
+    let clock = commands::local_clock();
+    let mood = state.chat.mood(clock.local, clock.ts_ms);
+    let changed = match state.mood.lock() {
+        Ok(mut last) => last.replace(mood) != Some(mood),
+        Err(_) => false,
+    };
+    if changed {
+        log_err("mood event", app.emit_to(MAIN_WINDOW, events::EVENT_MOOD, mood));
+    }
 }
 
 pub fn run() {
@@ -319,6 +345,9 @@ pub fn run() {
             commands::chat_cancel,
             commands::history_list,
             commands::history_clear,
+            commands::history_fresh_start,
+            commands::chat_budget,
+            commands::mood_get,
             commands::ai_status,
             commands::ai_models,
             commands::ai_model_caps,

@@ -2,8 +2,13 @@
 //!
 //! A turn: store the user message → resolve the model (auto-pick on first use) → read its caps (context
 //! length) → build system prompt + as much history as fits the budget + the new message with its turn line
-//! → stream the reply through the soft-stop limiter → store it. A prompt that still doesn't fit
-//! (Ollama refuses because we send `truncate: false`) drops the oldest 40% of the window and retries once.
+//! (time, mood, maybe "be brief") → stream the reply through the soft-stop limiter → store it, learn the
+//! token ratio from Ollama's real prompt count, update the mood. A prompt that still doesn't fit (Ollama
+//! refuses because we send `truncate: false`) drops the oldest 40% of the window and retries once.
+//!
+//! Budgets (docs/ARCHITECTURE.md, "بودجه Context"): `num_ctx` minus 10% safety margin minus the reply share
+//! minus the system prompt is the *room* for history + the new message. A message bigger than half the
+//! room is refused before anything is sent (`InputTooLong`).
 //!
 //! Independent of Tauri: events go to an `emit` callback, the provider is a trait object — so the whole
 //! flow is unit-tested with a fake provider below.
@@ -14,12 +19,13 @@ use crate::ai::{
     types::*,
     ChatProvider,
 };
-use crate::persona::{self, ReplyMode};
-use crate::settings::{AiSettings, ReplyLimits};
+use crate::persona::{self, Mood, MoodTracker, ReplyMode};
+use crate::settings::{AiSettings, PersonaSettings, ReplyLimits};
+use crate::tokens::{estimate_tokens, message_tokens, messages_tokens, scaled, Calibrator};
 use chrono::NaiveDateTime;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -34,8 +40,11 @@ pub const MAX_INPUT_CHARS: usize = 4000;
 const MAX_ENTRIES: usize = 400;
 /// Share of `num_ctx` kept free for estimation error.
 const SAFETY_MARGIN: f32 = 0.10;
-/// Role markers etc. per message in chat templates.
-const PER_MESSAGE_TOKENS: usize = 5;
+/// "(be brief)" is added when this many of the last `BRIEF_WINDOW` chat-mode replies hit the soft stop.
+const BRIEF_WINDOW: usize = 3;
+const BRIEF_AFTER: usize = 2;
+/// Log a warning when Ollama's real prompt count gets this close to `num_ctx`.
+const PROMPT_WARN_SHARE: f32 = 0.95;
 /// Old Aura replies longer than this (tokens) are shortened when sent back as history.
 const OLD_REPLY_TOKENS_COMPACT: usize = 120;
 const OLD_REPLY_TOKENS_STANDARD: usize = 300;
@@ -55,6 +64,13 @@ pub struct HistoryEntry {
     pub partial: bool,
 }
 
+/// The settings a turn reads (a snapshot taken when the message is sent).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChatConfig {
+    pub ai: AiSettings,
+    pub persona: PersonaSettings,
+}
+
 /// Wall clock for one turn (injected for tests).
 #[derive(Debug, Clone, Copy)]
 pub struct Clock {
@@ -68,6 +84,54 @@ pub struct TurnOutcome {
     pub resolved_model: Option<String>,
 }
 
+/// The history panel's view: every entry, and where the part still sent to the model begins.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryView {
+    pub entries: Vec<HistoryEntry>,
+    pub window_start: usize,
+}
+
+/// Where the context goes (settings: budget chart; main window: the long-message guard). Tokens, already
+/// corrected by the model's calibration ratio.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Budget {
+    /// Configured model ("" = picked on the first message).
+    pub model: String,
+    pub num_ctx: u32,
+    /// `num_ctx` < 8192: compact prompt.
+    pub compact: bool,
+    /// Real / estimated tokens for this model (1.0 until Ollama reported a prompt size).
+    pub ratio: f32,
+    pub safety: u32,
+    /// Reply share in chat mode (`num_predict`).
+    pub reply: u32,
+    /// System prompt (core + extended + the user's notes).
+    pub persona: u32,
+    /// Phase 4 / phase 5; always 0 for now.
+    pub memory: u32,
+    pub tools: u32,
+    /// The part of the conversation that would be sent now.
+    pub history: u32,
+    /// What's left for history + the new message.
+    pub room: u32,
+    /// Time/mood line added to every message.
+    pub turn_overhead: u32,
+    /// Largest message that is still sent (half the room, turn line included).
+    pub input_max: u32,
+    /// Ollama's real numbers for the last reply with this model (if it reported them).
+    pub last_prompt: Option<u32>,
+    pub last_cached: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct LastUsage {
+    key: String,
+    prompt: u32,
+    cached: Option<u32>,
+}
+
 #[derive(Default)]
 struct Inner {
     entries: Vec<HistoryEntry>,
@@ -75,6 +139,9 @@ struct Inner {
     window_start: usize,
     /// Bumped by `clear()`, so a turn that was running during a clear doesn't write into the new history.
     generation: u64,
+    /// Did the last chat-mode replies hit the soft stop (newest last, at most `BRIEF_WINDOW`).
+    recent_soft_stops: VecDeque<bool>,
+    mood: MoodTracker,
 }
 
 #[derive(Default)]
@@ -85,31 +152,26 @@ pub struct ChatService {
     /// Turns run one at a time, in order.
     turn_lock: tokio::sync::Mutex<()>,
     caps: Mutex<HashMap<String, ModelCaps>>,
+    calibration: Calibrator,
+    last_usage: Mutex<Option<LastUsage>>,
     seq: AtomicU64,
+}
+
+/// Prompt budget for one request: `room` = what's left for history + the new message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    pub safety: usize,
+    pub persona: usize,
+    pub room: usize,
 }
 
 // ───────────────────────────── pure helpers ─────────────────────────────
 
-fn is_arabic_script(c: char) -> bool {
-    matches!(c, '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' | '\u{08A0}'..='\u{08FF}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
-}
-
-/// Rough token count: ~3.5 chars/token for Latin text, ~1.7 for Persian (worst case among the tokenizers
-/// measured in tools/prompt_budget). Calibration against `prompt_eval_count` comes in phase 3.
-pub fn estimate_tokens(text: &str) -> usize {
-    let (mut arabic, mut other) = (0usize, 0usize);
-    for c in text.chars() {
-        if is_arabic_script(c) {
-            arabic += 1;
-        } else {
-            other += 1;
-        }
-    }
-    ((arabic as f32 / 1.7) + (other as f32 / 3.5)).ceil() as usize
-}
-
-fn message_tokens(m: &Message) -> usize {
-    estimate_tokens(&m.content) + PER_MESSAGE_TOKENS
+/// `system_tokens` raw (unscaled); everything returned is scaled by `ratio`.
+pub fn room_for(num_ctx: u32, system_tokens: usize, reply_tokens: u32, ratio: f32) -> Room {
+    let usable = (num_ctx as f32 * (1.0 - SAFETY_MARGIN)) as usize;
+    let persona = scaled(system_tokens, ratio);
+    Room { safety: num_ctx as usize - usable, persona, room: usable.saturating_sub(persona + reply_tokens as usize) }
 }
 
 /// Preferred models for < 8 GB VRAM first; then anything Gemma; then any chat model (not an embedder).
@@ -262,8 +324,16 @@ impl ChatService {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn history(&self) -> Vec<HistoryEntry> {
         self.inner.lock().map(|i| i.entries.clone()).unwrap_or_default()
+    }
+
+    pub fn history_view(&self) -> HistoryView {
+        self.inner
+            .lock()
+            .map(|i| HistoryView { entries: i.entries.clone(), window_start: i.window_start })
+            .unwrap_or(HistoryView { entries: Vec::new(), window_start: 0 })
     }
 
     pub fn clear(&self) {
@@ -272,6 +342,117 @@ impl ChatService {
             i.entries.clear();
             i.window_start = 0;
             i.generation += 1;
+            i.recent_soft_stops.clear();
+            i.mood.reset();
+        }
+    }
+
+    /// "شروع تازه": nothing so far is sent to the model any more (the history panel keeps showing it).
+    /// Phase 4 will summarize it into memory first. Cancels a running reply.
+    pub fn fresh_start(&self) {
+        self.cancel();
+        if let Ok(mut i) = self.inner.lock() {
+            i.window_start = i.entries.len();
+            i.generation += 1;
+            i.recent_soft_stops.clear();
+        }
+    }
+
+    /// Aura's mood right now (see `persona::MoodTracker`).
+    pub fn mood(&self, local: NaiveDateTime, ts_ms: i64) -> Mood {
+        self.inner.lock().map(|i| i.mood.current(local, ts_ms)).unwrap_or(Mood::Neutral)
+    }
+
+    fn wants_brief(&self) -> bool {
+        self.inner.lock().is_ok_and(|i| i.recent_soft_stops.iter().filter(|&&s| s).count() >= BRIEF_AFTER)
+    }
+
+    /// After a finished reply: soft-stop statistics (chat mode only) and the mood.
+    fn after_reply(&self, mode: ReplyMode, reason: EndReason, reply: &str, ts_ms: i64) {
+        let Ok(mut i) = self.inner.lock() else { return };
+        if mode == ReplyMode::Chat {
+            i.recent_soft_stops.push_back(reason == EndReason::SoftStop);
+            while i.recent_soft_stops.len() > BRIEF_WINDOW {
+                i.recent_soft_stops.pop_front();
+            }
+        }
+        i.mood.observe_reply(reply, ts_ms);
+    }
+
+    /// Removes the entry `id` if it is still the newest one (a message that was refused before sending).
+    fn pop_entry(&self, id: &str, generation: u64) {
+        if let Ok(mut i) = self.inner.lock() {
+            if i.generation == generation && i.entries.last().is_some_and(|e| e.id == id) {
+                i.entries.pop();
+                let len = i.entries.len();
+                i.window_start = i.window_start.min(len);
+            }
+        }
+    }
+
+    /// Learns the token ratio from Ollama's real prompt size and keeps the numbers for the budget chart.
+    fn learn_usage(&self, key: &str, req: &ChatRequest, usage: Usage) {
+        let estimated = messages_tokens(&req.messages);
+        let ratio = self.calibration.observe(key, estimated, usage.prompt, usage.cached);
+        let num_ctx = req.options.num_ctx;
+        if usage.prompt as f32 > num_ctx as f32 * PROMPT_WARN_SHARE {
+            eprintln!("[aura] chat: prompt used {} of {num_ctx} tokens (estimated {estimated}, ratio now {ratio:.2})", usage.prompt);
+        }
+        // With history in the request, the system prompt should have come from the KV cache.
+        if let (Some(cached), true) = (usage.cached, req.messages.len() > 2) {
+            let system = req.messages.first().map(message_tokens).unwrap_or(0);
+            if (cached as usize) < system / 2 {
+                eprintln!("[aura] chat: KV cache miss ({cached} of {} prompt tokens reused)", usage.prompt);
+            }
+        }
+        if let Ok(mut last) = self.last_usage.lock() {
+            *last = Some(LastUsage { key: key.to_string(), prompt: usage.prompt, cached: usage.cached });
+        }
+    }
+
+    /// Cached caps only (never asks the server).
+    fn known_caps(&self, key: &str) -> Option<ModelCaps> {
+        self.caps.lock().ok().and_then(|m| m.get(key).cloned())
+    }
+
+    /// Where the context of the next chat-mode turn would go, for these settings (the settings window passes
+    /// its unsaved draft). Never asks the server: uses the caps and calibration learned so far.
+    pub fn budget(&self, cfg: &AiSettings, persona_cfg: &PersonaSettings, local: NaiveDateTime) -> Budget {
+        let key = caps_key(&cfg.base_url, &cfg.model);
+        let caps = if cfg.model.is_empty() { None } else { self.known_caps(&key) };
+        let num_ctx = effective_num_ctx(cfg.num_ctx, caps.as_ref().and_then(|c| c.context_length));
+        let compact = num_ctx < persona::STANDARD_CTX;
+        let ratio = self.calibration.ratio(&key);
+        let system = Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx));
+        let reply = cfg.reply.chat.num_predict;
+        let r = room_for(num_ctx, message_tokens(&system), reply, ratio);
+        let turn_overhead = scaled(message_tokens(&Message::new(Role::User, format!("{}\n", persona::turn_line(local, Mood::Neutral, false)))), ratio);
+        let history = self
+            .inner
+            .lock()
+            .map(|i| {
+                let window = &i.entries[i.window_start.min(i.entries.len())..];
+                window.iter().map(|e| message_tokens(&to_model_message(e, compact))).sum::<usize>()
+            })
+            .unwrap_or(0);
+        let last = self.last_usage.lock().ok().and_then(|l| l.clone()).filter(|l| l.key == key);
+        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        Budget {
+            model: cfg.model.clone(),
+            num_ctx,
+            compact,
+            ratio,
+            safety: n(r.safety),
+            reply,
+            persona: n(r.persona),
+            memory: 0,
+            tools: 0,
+            history: n(scaled(history, ratio)),
+            room: n(r.room),
+            turn_overhead: n(turn_overhead),
+            input_max: n(r.room / 2),
+            last_prompt: last.as_ref().map(|l| l.prompt),
+            last_cached: last.and_then(|l| l.cached),
         }
     }
 
@@ -348,7 +529,7 @@ impl ChatService {
 
     /// Cached `/api/show` result for `key` (see `caps_key`).
     pub async fn caps_for(&self, provider: &dyn ChatProvider, key: &str, model: &str) -> Result<ModelCaps, AiError> {
-        if let Some(c) = self.caps.lock().ok().and_then(|m| m.get(key).cloned()) {
+        if let Some(c) = self.known_caps(key) {
             return Ok(c);
         }
         let caps = provider.model_caps(model).await?;
@@ -376,17 +557,19 @@ impl ChatService {
     pub async fn run_turn(
         &self,
         provider: &dyn ChatProvider,
-        cfg: &AiSettings,
+        conf: &ChatConfig,
         text: &str,
         clock: Clock,
         cancel: CancellationToken,
         emit: &(dyn Fn(ChatEvent) + Send + Sync),
     ) -> TurnOutcome {
+        let (cfg, persona_cfg) = (&conf.ai, &conf.persona);
         let _turn = self.turn_lock.lock().await;
         let mut outcome = TurnOutcome::default();
         let text: String = text.trim().chars().take(MAX_INPUT_CHARS).collect();
         let generation = self.inner.lock().map(|i| i.generation).unwrap_or(0);
-        let user = HistoryEntry { id: self.next_id("u", clock.ts_ms), role: Role::User, text: text.clone(), ts: clock.ts_ms, partial: false };
+        let user_id = self.next_id("u", clock.ts_ms);
+        let user = HistoryEntry { id: user_id.clone(), role: Role::User, text: text.clone(), ts: clock.ts_ms, partial: false };
         self.push(user, generation);
         if cancel.is_cancelled() {
             emit(error_event(&cancelled()));
@@ -418,20 +601,31 @@ impl ChatService {
                 None
             }
         };
-        let limits = match persona::detect_reply_mode(&text) {
+        let mode = persona::detect_reply_mode(&text);
+        let limits = match mode {
             ReplyMode::Chat => cfg.reply.chat,
             ReplyMode::Detail => cfg.reply.detail,
         };
         let options = gen_options(cfg, caps.as_ref(), limits);
         let num_ctx = options.num_ctx;
         let compact = num_ctx < persona::STANDARD_CTX;
+        let ratio = self.calibration.ratio(&key);
 
         // ── prompt ──
-        let system = Message::new(Role::System, persona::system_prompt(&cfg.user_name, num_ctx));
-        let turn = Message::new(Role::User, format!("{}\n{}", persona::turn_line(clock.local), text));
-        let fixed = message_tokens(&system) + message_tokens(&turn) + limits.num_predict as usize;
-        let usable = (num_ctx as f32 * (1.0 - SAFETY_MARGIN)) as usize;
-        let budget = usable.saturating_sub(fixed);
+        let mood = self.mood(clock.local, clock.ts_ms);
+        let brief = mode == ReplyMode::Chat && self.wants_brief();
+        let system = Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx));
+        let turn = Message::new(Role::User, format!("{}\n{}", persona::turn_line(clock.local, mood, brief), text));
+        let room = room_for(num_ctx, message_tokens(&system), limits.num_predict, ratio).room;
+        let turn_cost = scaled(message_tokens(&turn), ratio);
+        if turn_cost > room / 2 {
+            // Pasted walls of text: refused before anything is sent (the UI warns earlier, this is the guard).
+            self.pop_entry(&user_id, generation);
+            emit(ChatEvent::Error { kind: ErrorKind::InputTooLong, message: format!("message needs ~{turn_cost} tokens, limit {}", room / 2) });
+            return outcome;
+        }
+        // fit_window counts raw estimates
+        let budget = ((room - turn_cost) as f32 / ratio) as usize;
 
         let message_id = self.next_id("a", clock.ts_ms);
         emit(ChatEvent::Start { message_id: message_id.clone(), model: model.clone() });
@@ -486,11 +680,17 @@ impl ChatService {
             };
             match result {
                 Ok(end) => {
+                    if let Some(usage) = end.usage {
+                        self.learn_usage(&key, &req, usage);
+                    }
+                    self.after_reply(mode, end.reason, &reply, clock.ts_ms);
                     save(reply, matches!(end.reason, EndReason::Incomplete | EndReason::Length));
                     emit(ChatEvent::Done { reason: end.reason, usage: end.usage });
                 }
                 Err(e) if e.kind == ErrorKind::TooLong && !retried && reply.is_empty() => {
                     retried = true;
+                    let ratio = self.calibration.too_long(&key);
+                    eprintln!("[aura] chat: prompt too long for {model}; token ratio now {ratio:.2}");
                     let n = self.drop_oldest_batch();
                     if n > 0 {
                         emit(ChatEvent::HistoryTrimmed { dropped: n as u32 });
@@ -555,14 +755,6 @@ mod tests {
     }
 
     #[test]
-    fn persian_costs_more_tokens_than_english() {
-        assert_eq!(estimate_tokens(""), 0);
-        let fa = estimate_tokens("سلام، امروز حالت چطوره؟");
-        let en = estimate_tokens("Hello, how are you today?");
-        assert!(fa > en, "{fa} vs {en}");
-    }
-
-    #[test]
     fn long_old_replies_are_shortened_at_sentence_ends() {
         let long = "First sentence here. ".repeat(40);
         let s = shorten_reply(&long, 30);
@@ -617,6 +809,8 @@ mod tests {
         context_length: Option<u32>,
         scripts: Mutex<Vec<Script>>,
         requests: Mutex<Vec<ChatRequest>>,
+        /// Reported at the end of every finished reply.
+        usage: Usage,
     }
 
     impl Fake {
@@ -626,6 +820,7 @@ mod tests {
                 context_length: Some(131072),
                 scripts: Mutex::new(scripts),
                 requests: Mutex::new(Vec::new()),
+                usage: Usage { prompt: 100, completion: 10, cached: None },
             }
         }
     }
@@ -656,7 +851,7 @@ mod tests {
                             return Ok(StreamEnd { reason: EndReason::SoftStop, usage: None });
                         }
                     }
-                    Ok(StreamEnd { reason, usage: Some(Usage { prompt: 100, completion: 10 }) })
+                    Ok(StreamEnd { reason, usage: Some(self.usage) })
                 }
                 Script::Fail(kind) => Err(AiError::new(kind, "scripted")),
                 Script::Hang(pieces) => {
@@ -683,7 +878,8 @@ mod tests {
         let sink = events.clone();
         let emit = move |e: ChatEvent| sink.lock().unwrap().push(e);
         let (id, token) = svc.begin();
-        let out = svc.run_turn(fake, cfg, text, clock(), token, &emit).await;
+        let conf = ChatConfig { ai: cfg.clone(), persona: PersonaSettings::default() };
+        let out = svc.run_turn(fake, &conf, text, clock(), token, &emit).await;
         svc.finish(id);
         let ev = events.lock().unwrap().clone();
         (ev, out)
@@ -831,6 +1027,99 @@ mod tests {
         assert!(svc.history().is_empty());
         turn(&svc, &fake, &cfg(), "2").await;
         assert_eq!(fake.requests.lock().unwrap()[1].messages.len(), 2);
+    }
+
+    fn last_user_message(fake: &Fake, request: usize) -> String {
+        fake.requests.lock().unwrap()[request].messages.last().unwrap().content.clone()
+    }
+
+    #[tokio::test]
+    async fn a_huge_message_is_refused_before_anything_is_sent() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![]);
+        let small = AiSettings { num_ctx: 2048, ..cfg() };
+        let (ev, _) = turn(&svc, &fake, &small, &"ب".repeat(3000)).await;
+        assert!(matches!(ev.as_slice(), [ChatEvent::Error { kind: ErrorKind::InputTooLong, .. }]), "{ev:?}");
+        assert!(fake.requests.lock().unwrap().is_empty());
+        assert!(svc.history().is_empty(), "the refused message is not kept");
+        // the same text fits a big context
+        let fake = Fake::new(vec![Script::Reply(vec!["OK."], EndReason::Stop)]);
+        let (ev, _) = turn(&svc, &fake, &cfg(), &"ب".repeat(3000)).await;
+        assert!(matches!(ev.last(), Some(ChatEvent::Done { .. })));
+    }
+
+    #[tokio::test]
+    async fn be_brief_after_two_soft_stops_in_chat_mode_only() {
+        let svc = ChatService::new();
+        let long = || Script::Reply(vec!["One. Two. Three. Four."], EndReason::Stop);
+        let short = || Script::Reply(vec!["Ok."], EndReason::Stop);
+        let fake = Fake::new(vec![long(), long(), long(), long(), short(), short()]);
+        turn(&svc, &fake, &cfg(), "a").await;
+        assert!(!last_user_message(&fake, 0).contains("(be brief)"));
+        turn(&svc, &fake, &cfg(), "b").await;
+        assert!(!last_user_message(&fake, 1).contains("(be brief)"), "one soft stop isn't enough");
+        turn(&svc, &fake, &cfg(), "c").await;
+        assert!(last_user_message(&fake, 2).contains("mood: neutral) (be brief)\nc"), "{}", last_user_message(&fake, 2));
+        turn(&svc, &fake, &cfg(), "explain closures").await; // detail mode: not counted, no reminder
+        assert!(!last_user_message(&fake, 3).contains("(be brief)"), "detail mode may be long");
+        turn(&svc, &fake, &cfg(), "e").await; // chat window [soft, soft, soft] → brief
+        assert!(last_user_message(&fake, 4).contains("(be brief)"));
+        turn(&svc, &fake, &cfg(), "f").await; // [soft, soft, short] → still brief
+        assert!(last_user_message(&fake, 5).contains("(be brief)"));
+    }
+
+    #[tokio::test]
+    async fn the_mood_of_a_reply_reaches_the_next_turn_line() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![Script::Reply(vec!["[[emo:sad]] ", "Oh no."], EndReason::Stop), Script::Reply(vec!["Hm."], EndReason::Stop)]);
+        turn(&svc, &fake, &cfg(), "my cat is sick").await;
+        assert_eq!(svc.mood(clock().local, clock().ts_ms), Mood::Sad);
+        turn(&svc, &fake, &cfg(), "yeah").await;
+        assert!(last_user_message(&fake, 1).contains("mood: sad)"), "{}", last_user_message(&fake, 1));
+    }
+
+    #[tokio::test]
+    async fn fresh_start_keeps_the_panel_but_not_the_model_context() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![Script::Reply(vec!["A."], EndReason::Stop), Script::Reply(vec!["B."], EndReason::Stop)]);
+        turn(&svc, &fake, &cfg(), "1").await;
+        svc.fresh_start();
+        turn(&svc, &fake, &cfg(), "2").await;
+        assert_eq!(fake.requests.lock().unwrap()[1].messages.len(), 2, "system + new message only");
+        let view = svc.history_view();
+        assert_eq!((view.entries.len(), view.window_start), (4, 2));
+    }
+
+    #[tokio::test]
+    async fn real_prompt_sizes_calibrate_the_budget() {
+        let svc = ChatService::new();
+        let persona = PersonaSettings::default();
+        let before = svc.budget(&cfg(), &persona, clock().local);
+        assert_eq!((before.ratio, before.history, before.last_prompt), (1.0, 0, None));
+        assert_eq!((before.num_ctx, before.safety, before.reply), (8192, 820, 200));
+        assert_eq!(before.room, 8192 - 820 - before.persona - 200);
+        assert_eq!(before.input_max, before.room / 2);
+
+        let mut fake = Fake::new(vec![Script::Reply(vec!["[[emo:smile]] Hi."], EndReason::Stop)]);
+        fake.usage = Usage { prompt: 2000, completion: 5, cached: Some(0) };
+        turn(&svc, &fake, &cfg(), "hello").await;
+        let after = svc.budget(&cfg(), &persona, clock().local);
+        assert!(after.ratio > 1.5, "the estimate was low: {}", after.ratio);
+        assert!(after.persona > before.persona && after.history > 0);
+        assert_eq!((after.last_prompt, after.last_cached), (Some(2000), Some(0)));
+        // another model has its own (unknown) ratio
+        let other = AiSettings { model: "qwen3:4b".into(), ..cfg() };
+        assert_eq!(svc.budget(&other, &persona, clock().local).ratio, 1.0);
+    }
+
+    #[tokio::test]
+    async fn user_notes_cost_budget() {
+        let svc = ChatService::new();
+        let plain = svc.budget(&cfg(), &PersonaSettings::default(), clock().local);
+        let notes = PersonaSettings { user_name: "Sara".into(), notes: "Always answer in English. ".repeat(20) };
+        let with_notes = svc.budget(&cfg(), &notes, clock().local);
+        assert!(with_notes.persona > plain.persona + 100);
+        assert!(with_notes.room < plain.room);
     }
 
     #[tokio::test]
