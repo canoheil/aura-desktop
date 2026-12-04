@@ -1,0 +1,12 @@
+# Keep LF everywhere, also in Windows checkouts: docs/CHARACTER.md is compiled into the app
+# (include_str!) and parsed, and the sprite tools hash/compare text files.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.psd binary
+*.woff2 binary

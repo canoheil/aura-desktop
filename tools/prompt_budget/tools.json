@@ -1,0 +1,8 @@
+[
+  {"type":"function","function":{"name":"reminder","description":"Add, list or cancel reminders.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"]},"text":{"type":"string"},"due":{"type":"string","description":"Local ISO time, e.g. 2026-11-25T18:30"},"id":{"type":"integer"}},"required":["action"]}}},
+  {"type":"function","function":{"name":"open","description":"Open a website URL or launch an installed app by name.","parameters":{"type":"object","properties":{"target":{"type":"string","description":"URL or app name"}},"required":["target"]}}},
+  {"type":"function","function":{"name":"notes","description":"Save or search the user's notes.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["save","search"]},"title":{"type":"string"},"text":{"type":"string","description":"Note body or search query"}},"required":["action","text"]}}},
+  {"type":"function","function":{"name":"memory","description":"Remember or forget a long-term fact about the user.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["remember","forget"]},"fact":{"type":"string","description":"One short fact, in English"}},"required":["action","fact"]}}},
+  {"type":"function","function":{"name":"system_info","description":"CPU, RAM, battery and disk usage.","parameters":{"type":"object","properties":{},"required":[]}}},
+  {"type":"function","function":{"name":"read_clipboard","description":"Read the clipboard text.","parameters":{"type":"object","properties":{},"required":[]}}}
+]

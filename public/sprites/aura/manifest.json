@@ -1,0 +1,346 @@
+{
+  "schema": "aura.sprites.v2",
+  "character": "aura",
+  "source_imported_at": "2026-12-02T20:50:14Z",
+  "stabilized_at": "2026-12-03T15:08:49Z",
+  "rest": {
+    "base": "rest/base.png",
+    "blink": "rest/blink.png",
+    "canvas": [
+      271,
+      456
+    ],
+    "anchor": [
+      140,
+      451
+    ]
+  },
+  "actions": {
+    "error": {
+      "frames": [
+        "error/error_00.png",
+        "error/error_01.png",
+        "error/error_02.png",
+        "error/error_03.png",
+        "error/error_04.png",
+        "error/error_05.png",
+        "error/error_06.png",
+        "error/error_07.png"
+      ],
+      "durations_ms": [
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83,
+        84
+      ],
+      "total_ms": 667,
+      "loop": false,
+      "canvas": [
+        271,
+        456
+      ],
+      "anchor": [
+        140,
+        451
+      ],
+      "mode": "face",
+      "qa": {
+        "mean_step_raw": 13.49,
+        "mean_step": 0.16
+      }
+    },
+    "happy": {
+      "frames": [
+        "happy/happy_00.png",
+        "happy/happy_01.png",
+        "happy/happy_02.png",
+        "happy/happy_03.png",
+        "happy/happy_04.png",
+        "happy/happy_05.png",
+        "happy/happy_06.png",
+        "happy/happy_07.png",
+        "happy/happy_08.png",
+        "happy/happy_09.png",
+        "happy/happy_10.png",
+        "happy/happy_11.png"
+      ],
+      "durations_ms": [
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83,
+        84,
+        83
+      ],
+      "total_ms": 1000,
+      "loop": true,
+      "canvas": [
+        271,
+        456
+      ],
+      "anchor": [
+        140,
+        451
+      ],
+      "mode": "face",
+      "qa": {
+        "mean_step_raw": 13.38,
+        "mean_step": 0.13
+      }
+    },
+    "idle": {
+      "frames": [
+        "idle/idle_00.png",
+        "idle/idle_01.png",
+        "idle/idle_02.png",
+        "idle/idle_03.png",
+        "idle/idle_04.png",
+        "idle/idle_05.png",
+        "idle/idle_06.png",
+        "idle/idle_07.png",
+        "idle/idle_08.png",
+        "idle/idle_09.png",
+        "idle/idle_10.png",
+        "idle/idle_11.png",
+        "idle/idle_12.png",
+        "idle/idle_13.png",
+        "idle/idle_14.png",
+        "idle/idle_15.png"
+      ],
+      "durations_ms": [
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83
+      ],
+      "total_ms": 1333,
+      "loop": true,
+      "canvas": [
+        271,
+        456
+      ],
+      "anchor": [
+        140,
+        451
+      ],
+      "mode": "face",
+      "qa": {
+        "mean_step_raw": 11.96,
+        "mean_step": 0.11
+      }
+    },
+    "listening": {
+      "frames": [
+        "listening/listening_00.png",
+        "listening/listening_06.png",
+        "listening/listening_07.png",
+        "listening/listening_06.png"
+      ],
+      "durations_ms": [
+        700,
+        500,
+        900,
+        500
+      ],
+      "total_ms": 2600,
+      "loop": true,
+      "canvas": [
+        271,
+        456
+      ],
+      "anchor": [
+        140,
+        451
+      ],
+      "mode": "face",
+      "qa": {
+        "mean_step_raw": 16.07,
+        "mean_step": 0.1
+      },
+      "blend_ms": 300
+    },
+    "sad": {
+      "frames": [
+        "sad/sad_00.png",
+        "sad/sad_01.png",
+        "sad/sad_02.png",
+        "sad/sad_03.png",
+        "sad/sad_04.png",
+        "sad/sad_05.png",
+        "sad/sad_06.png",
+        "sad/sad_07.png"
+      ],
+      "durations_ms": [
+        167,
+        166,
+        167,
+        167,
+        166,
+        167,
+        167,
+        166
+      ],
+      "total_ms": 1333,
+      "loop": true,
+      "canvas": [
+        271,
+        456
+      ],
+      "anchor": [
+        140,
+        451
+      ],
+      "mode": "face",
+      "qa": {
+        "mean_step_raw": 12.81,
+        "mean_step": 0.14
+      }
+    },
+    "talk": {
+      "frames": [
+        "talk/talk_00.png",
+        "talk/talk_01.png",
+        "talk/talk_02.png",
+        "talk/talk_03.png",
+        "talk/talk_04.png",
+        "talk/talk_05.png",
+        "talk/talk_06.png",
+        "talk/talk_07.png",
+        "talk/talk_08.png",
+        "talk/talk_09.png",
+        "talk/talk_10.png",
+        "talk/talk_11.png"
+      ],
+      "durations_ms": [
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83,
+        84,
+        83
+      ],
+      "total_ms": 1000,
+      "loop": true,
+      "canvas": [
+        271,
+        456
+      ],
+      "anchor": [
+        140,
+        451
+      ],
+      "mode": "face",
+      "qa": {
+        "mean_step_raw": 11.46,
+        "mean_step": 0.11
+      }
+    },
+    "thinking": {
+      "frames": [
+        "thinking/thinking_00.png",
+        "thinking/thinking_04.png",
+        "thinking/thinking_06.png",
+        "thinking/thinking_07.png",
+        "thinking/thinking_06.png",
+        "thinking/thinking_04.png"
+      ],
+      "durations_ms": [
+        600,
+        500,
+        600,
+        900,
+        500,
+        500
+      ],
+      "total_ms": 3600,
+      "loop": true,
+      "canvas": [
+        271,
+        456
+      ],
+      "anchor": [
+        140,
+        451
+      ],
+      "mode": "face",
+      "qa": {
+        "mean_step_raw": 11.42,
+        "mean_step": 0.1
+      },
+      "blend_ms": 250
+    },
+    "wave": {
+      "frames": [
+        "wave/wave_00.png",
+        "wave/wave_01.png",
+        "wave/wave_02.png",
+        "wave/wave_03.png",
+        "wave/wave_04.png",
+        "wave/wave_05.png",
+        "wave/wave_06.png",
+        "wave/wave_07.png",
+        "wave/wave_08.png",
+        "wave/wave_09.png",
+        "wave/wave_10.png",
+        "wave/wave_11.png"
+      ],
+      "durations_ms": [
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83,
+        84,
+        83,
+        83,
+        84,
+        83
+      ],
+      "total_ms": 1000,
+      "loop": true,
+      "canvas": [
+        271,
+        456
+      ],
+      "anchor": [
+        140,
+        451
+      ],
+      "mode": "motion",
+      "qa": {
+        "mean_step_raw": 14.77,
+        "mean_step": 4.7
+      }
+    }
+  }
+}

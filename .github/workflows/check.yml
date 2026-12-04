@@ -1,0 +1,99 @@
+name: check
+
+on:
+  push:
+    branches: [main, "arena/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend (svelte-check, vitest, vite build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6 # version from package.json "packageManager"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm test
+      - run: pnpm build
+
+  windows:
+    name: Windows (clippy, cargo test, tauri build)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: pnpm install --frozen-lockfile
+      # generate_context!() embeds dist/ at compile time, so the frontend must be built first.
+      - run: pnpm build
+      - name: cargo clippy
+        working-directory: src-tauri
+        shell: bash
+        # Each diagnostic becomes an annotation (file:line: message), readable without the raw log.
+        run: |
+          set +e
+          cargo clippy --all-targets --color never --message-format=short -- -D warnings 2>&1 | tee clippy.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' clippy.log | tr -d '\r' | head -n 40 | while IFS= read -r line; do
+              echo "::error title=clippy::$(printf '%s' "$line" | sed 's/%/%25/g')"
+            done
+            echo "::error title=clippy (tail)::$(tail -n 30 clippy.log | sed 's/%/%25/g' | tr -d '\r' | awk '{printf "%s%%0A", $0}')"
+          fi
+          exit "$status"
+      - name: cargo test
+        working-directory: src-tauri
+        shell: bash
+        # Failing tests are surfaced as annotations (one per test, with its panic message) so they are
+        # readable from the run summary / API without downloading the raw log.
+        run: |
+          set +e
+          cargo test --color never 2>&1 | tee test.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            awk '
+              function emit() { if (buf != "") { n++; print buf; buf = "" } }
+              { gsub(/\r/, ""); gsub(/%/, "%25") }
+              /^---- .* stdout ----$/ { emit(); buf = $0; next }
+              /^failures:$/ || /^test result:/ { emit(); next }
+              buf != "" { buf = buf "%0A" $0 }
+              END { emit() }
+            ' test.log > failures.txt
+            i=0
+            while IFS= read -r block; do
+              i=$((i + 1))
+              if [ $i -le 10 ]; then echo "::error title=cargo test::$block"; else echo "::warning title=cargo test::$block"; fi
+            done < failures.txt
+            if [ $i -eq 0 ]; then
+              echo "::error title=cargo test (tail)::$(tail -n 40 test.log | sed 's/%/%25/g' | tr -d '\r' | awk '{printf "%s%%0A", $0}')"
+            fi
+          fi
+          exit "$status"
+      - name: tauri build (NSIS installer)
+        run: pnpm tauri build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aura-windows
+          path: |
+            src-tauri/target/release/aura-desktop.exe
+            src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
