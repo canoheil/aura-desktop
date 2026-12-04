@@ -125,7 +125,7 @@ fn disks() -> Vec<DiskInfo> {
         }
         out.push(DiskInfo { mount, free: d.available_space(), total: d.total_space() });
     }
-    out.sort_by(|a, b| b.total.cmp(&a.total));
+    out.sort_by_key(|d| std::cmp::Reverse(d.total));
     out.truncate(MAX_DISKS);
     out
 }

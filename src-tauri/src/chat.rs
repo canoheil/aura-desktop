@@ -1545,7 +1545,7 @@ mod tests {
         let svc = ChatService::new();
         let fake = Fake::new(vec![Script::Reply(vec!["Hm."], EndReason::Stop)]);
         turn_conf(&svc, &fake, &tool_conf(&[]), "remind me in 5 minutes", None).await;
-        let req = &fake.requests.lock().unwrap()[0];
+        let req = fake.requests.lock().unwrap()[0].clone();
         assert!(req.tools.is_none(), "the model can't call tools");
         assert!(!req.messages[0].content.contains("Tools:"));
 
