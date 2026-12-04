@@ -199,6 +199,7 @@ pub async fn run_pass(
             messages: pass::build_messages(&input),
             options: options.clone(),
             format: Some(pass::schema(!older.is_empty())),
+            tools: None,
         };
 
         // ── ask ──

@@ -58,6 +58,7 @@ class SettingsMock {
     position: null,
     ai: { ...DEFAULT_AI, model: flags.has('setup') || flags.has('empty') ? '' : 'gemma4:e2b' },
     persona: { userName: '', notes: '' },
+    tools: { permissions: {} },
     firstRunDone: !flags.has('setup'),
   };
   private installed: ModelInfo[] = flags.has('empty')
@@ -82,6 +83,7 @@ class SettingsMock {
       const notes = patch.persona.notes.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
       this.settings.persona = { userName: patch.persona.userName.trim().slice(0, MAX_USER_NAME), notes: [...notes].slice(0, MAX_NOTES).join('').trimEnd() };
     }
+    if (patch.tools) this.settings.tools = structuredClone(patch.tools);
     if (patch.firstRunDone !== undefined) this.settings.firstRunDone = patch.firstRunDone;
     return structuredClone(this.settings);
   }

@@ -37,6 +37,14 @@ export interface PersonaSettings {
 export const MAX_USER_NAME = 40;
 export const MAX_NOTES = 1000;
 
+/** How a tool may run: on its own, after asking (بله / همیشه / نه), or not at all. */
+export type ToolPermission = 'auto' | 'confirm' | 'blocked';
+
+/** src-tauri/src/settings.rs `ToolSettings`: only the user's choices; other tools keep their default. */
+export interface ToolSettings {
+  permissions: Record<string, ToolPermission>;
+}
+
 export interface Settings {
   version: number;
   scale: number;
@@ -44,6 +52,7 @@ export interface Settings {
   position: { x: number; y: number } | null;
   ai: AiSettings;
   persona: PersonaSettings;
+  tools: ToolSettings;
   firstRunDone: boolean;
 }
 
@@ -51,6 +60,7 @@ export interface Settings {
 export interface SettingsPatch {
   ai?: AiSettings;
   persona?: PersonaSettings;
+  tools?: ToolSettings;
   firstRunDone?: boolean;
 }
 

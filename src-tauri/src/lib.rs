@@ -8,6 +8,8 @@
 //! tab (the user's own notes).
 //! Phase 4: memory — the conversation in SQLite (continues after a restart), facts and a running summary
 //! from a background memory pass, the `memory` prompt block, the memory tab.
+//! Phase 5: tool calling — reminders (fired by the background thread), the memory tool, system info;
+//! permissions with a confirm bubble.
 
 mod ai;
 mod chat;
@@ -21,12 +23,13 @@ mod probe;
 mod settings;
 mod tasks;
 mod tokens;
+mod tools;
 mod tray;
 mod window;
 
 use chat::ChatConfig;
 use persona::Mood;
-use settings::{SavedPosition, Settings, SCALES};
+use settings::{Permission, SavedPosition, Settings, SCALES};
 use std::{
     fmt::Display,
     path::PathBuf,
@@ -54,6 +57,14 @@ const SETTINGS_REVEAL_FALLBACK: Duration = Duration::from_secs(4);
 pub(crate) const MEMORY_IDLE: Duration = Duration::from_secs(120);
 /// Work left over from the last session waits this long after startup (Ollama may still be starting).
 const MEMORY_STARTUP_DELAY: Duration = Duration::from_secs(30);
+/// WebView2 arguments; must equal `additionalBrowserArgs` of the main window in tauri.conf.json (windows of
+/// one app share a WebView2 environment, which fails on different arguments). wry's defaults, plus sound
+/// without a click first (a reminder's "ding" after a restart).
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+/// Reminders fire only once the main window has been up this long (its listeners must be ready).
+const REMINDER_START_DELAY: Duration = Duration::from_secs(4);
+/// A reminder fired more than this after its time (the app wasn't running) says it's late.
+const REMINDER_LATE_MS: i64 = 120_000;
 
 pub struct AppState {
     settings: Mutex<Settings>,
@@ -92,7 +103,7 @@ impl AppState {
     }
 
     fn chat_config(&self) -> ChatConfig {
-        self.settings.lock().map(|s| ChatConfig { ai: s.ai.clone(), persona: s.persona.clone() }).unwrap_or_default()
+        self.settings.lock().map(|s| ChatConfig { ai: s.ai.clone(), persona: s.persona.clone(), tools: s.tools.clone() }).unwrap_or_default()
     }
 
     fn settings_snapshot(&self) -> Settings {
@@ -183,6 +194,7 @@ pub(crate) fn open_settings_at(app: &AppHandle, tab: Option<String>) {
         .center()
         .theme(Some(tauri::Theme::Dark))
         .visible(false)
+        .additional_browser_args(BROWSER_ARGS)
         .build();
     match built {
         Ok(win) => {
@@ -329,6 +341,60 @@ async fn run_memory_pass(app: &AppHandle, state: &AppState, token: &tokio_util::
     }
 }
 
+/// "همیشه" in the confirm bubble: these tools run without asking from now on.
+pub(crate) fn allow_tools(app: &AppHandle, names: &[String]) {
+    let state = app.state::<AppState>();
+    state.update_settings(|s| {
+        for name in names {
+            s.tools.permissions.insert(name.clone(), Permission::Auto);
+        }
+    });
+    emit_settings(app);
+}
+
+/// After a tool ran in a turn: what the rest of the app has to know (the memory tab, the "یادم موند ✓" hint).
+pub(crate) fn after_tool(app: &AppHandle, tool: &str, info: &serde_json::Value) {
+    if tool == tools::MEMORY {
+        if info["action"] == "remember" && info["new"] == true {
+            let facts = info["fact"].as_str().map(|f| vec![f.to_string()]).unwrap_or_default();
+            log_err("memory learned event", app.emit_to(MAIN_WINDOW, events::EVENT_MEMORY_LEARNED, events::MemoryLearned { facts }));
+        }
+        emit_memory_changed(app, false);
+    }
+}
+
+/// Reminders due by now: Aura is shown and says them (`EVENT_REMINDER`); each also joins the conversation,
+/// later if a turn is running (`pending` keeps those until then).
+fn fire_due_reminders(app: &AppHandle, state: &AppState, pending: &mut Vec<(String, i64)>) {
+    pending.retain(|(text, ts)| !state.chat.add_notice(text, *ts));
+    let Some(store) = state.chat.store() else { return };
+    let now = commands::local_clock().ts_ms;
+    // A cheap read every tick; the write only when something is due.
+    let due = match store.next_reminder_due() {
+        Ok(Some(t)) if t <= now => store.take_due_reminders(now),
+        Ok(_) => return,
+        Err(e) => Err(e),
+    };
+    let due = match due {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[aura] reminders: {e}");
+            return;
+        }
+    };
+    for r in due {
+        let late = now - r.due_at > REMINDER_LATE_MS;
+        let message = tools::reminder::notice_text(&r.text, late);
+        eprintln!("[aura] reminder {} is due", r.id);
+        show_aura(app);
+        let payload = events::ReminderDue { id: r.id, text: r.text, message: message.clone(), due_at: r.due_at, late };
+        log_err("reminder event", app.emit_to(MAIN_WINDOW, events::EVENT_REMINDER, payload));
+        if !state.chat.add_notice(&message, now) {
+            pending.push((message, now));
+        }
+    }
+}
+
 pub(crate) fn emit_memory_changed(app: &AppHandle, conversation_cleared: bool) {
     log_err("memory changed event", app.emit(events::EVENT_MEMORY_CHANGED, events::MemoryChanged { conversation_cleared }));
 }
@@ -412,6 +478,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         "spawn background thread",
         thread::Builder::new().name("aura-background".into()).spawn(move || {
             let mut waited = Duration::ZERO;
+            let mut pending_notices = Vec::new();
             loop {
                 thread::sleep(SAVE_INTERVAL);
                 waited += SAVE_INTERVAL;
@@ -423,6 +490,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 state.save_if_dirty();
                 publish_mood(&handle, &state);
+                if waited >= REMINDER_START_DELAY && state.revealed.load(Ordering::Acquire) {
+                    fire_due_reminders(&handle, &state, &mut pending_notices);
+                }
             }
         }),
     );
@@ -479,7 +549,8 @@ pub fn run() {
             commands::memory_fact_add,
             commands::memory_fact_update,
             commands::memory_fact_delete,
-            commands::memory_clear
+            commands::memory_clear,
+            commands::tool_confirm
         ])
         .setup(setup)
         .on_window_event(|win, event| {
@@ -502,4 +573,13 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_window_gets_the_same_webview_arguments() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["app"]["windows"][0]["additionalBrowserArgs"], super::BROWSER_ARGS);
+    }
 }

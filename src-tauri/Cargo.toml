@@ -4,8 +4,8 @@ version = "0.1.0"
 description = "Aura — an anime companion that lives on your Windows desktop"
 authors = ["canoheil"]
 edition = "2021"
-# Tauri 2.13 requires Rust 1.92+.
-rust-version = "1.92"
+# Tauri 2.13 requires Rust 1.92+, sysinfo 0.40 (system_info tool) 1.95+.
+rust-version = "1.95"
 
 [lib]
 name = "aura_desktop_lib"
@@ -29,6 +29,12 @@ async-trait = "0.1.89"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 # Memory (phase 4): %APPDATA%\aura-desktop\aura.db. `bundled` compiles SQLite in (nothing to install on Windows).
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+# The `system_info` tool (phase 5): CPU, RAM and disks on Windows/Linux/macOS. Only what it reads.
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk"] }
+
+[target.'cfg(windows)'.dependencies]
+# Battery for `system_info` (sysinfo has none): GetSystemPowerStatus. Same `windows` version as Tauri/sysinfo.
+windows = { version = "0.62", features = ["Win32_System_Power"] }
 
 [dev-dependencies]
 # Fake Ollama server in the provider tests.

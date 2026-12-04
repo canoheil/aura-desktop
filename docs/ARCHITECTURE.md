@@ -66,11 +66,11 @@ aura-desktop/
 │   │   │   ├── facts.rs
 │   │   │   └── summarize.rs
 │   │   ├── tools/
-│   │   │   ├── registry.rs
-│   │   │   ├── permissions.rs
-│   │   │   ├── runner.rs       # حلقه Tool Calling
+│   │   │   ├── mod.rs          # رجیستری، مجوزها، Toolbox (اجرا + سؤال تأیید)؛ حلقه در chat.rs
 │   │   │   ├── router.rs       # انتخاب ابزارها بر اساس کلمات کلیدی (حالت فشرده)
-│   │   │   └── builtin/        # reminder، open، notes، memory، system_info، read_clipboard
+│   │   │   ├── reminder.rs     # add / list / cancel، حساب زمان
+│   │   │   ├── memory_tool.rs  # remember / forget
+│   │   │   └── system_info.rs  # CPU، RAM، دیسک، باتری
 │   │   ├── proactive/
 │   │   │   ├── engine.rs       # Behavior Engine: رفتار / جمله آماده / پیام AI
 │   │   │   ├── sensors/        # idle، clock، fullscreen (بعداً: app، media، vision)
@@ -472,32 +472,41 @@ Ollama endpoint برای توکنایز کردن نداره، پس:
 
 ## 🛠️ Tool Calling
 
-```rust
-pub struct ToolDef {
-    pub name: &'static str,
-    pub description: &'static str,
-    pub parameters: serde_json::Value,     // JSON Schema
-    pub default_permission: Permission,    // Auto | Confirm | Blocked
-}
+کد: `src-tauri/src/tools/` (رجیستری، مجوزها، ابزارها) و حلقه در `chat.rs` (`run_turn` / `run_tool`).
 
-#[async_trait]
-pub trait Tool: Send + Sync {
-    fn def(&self) -> &ToolDef;
-    async fn run(&self, args: serde_json::Value, ctx: &ToolCtx) -> anyhow::Result<serde_json::Value>;
+```rust
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub default: Permission,     // Auto | Confirm | Blocked
+    schema: fn() -> Value,       // ورودی آرایه tools در Ollama
 }
+pub static SPECS: [ToolSpec; N]; // ترتیب ثابت: کش KV ثابت می‌مونه
 ```
 
 | ابزار | مجوز پیش‌فرض |
 |---|---|
-| `reminder` (add / list / cancel)، `notes` (save / search)، `memory` (remember / forget)، `system_info` | خودکار |
-| `open` (URL یا برنامه)، `read_clipboard` | با تأیید |
+| `reminder` (add / list / cancel)، `notes` (save / search)، `memory` (remember / forget)، `system_info`، `open` (برنامه منوی Start یا لینک http/https) | خودکار |
+| `read_clipboard` | با تأیید |
 
-> ابزارهای هم‌خانواده با یه پارامتر `action` ادغام شدن (۶ ابزار به جای ۱۲) تا اسکیمای ابزارها حدود ۴۴۰ توکن بگیره، نه ۶۴۰. `get_datetime` حذف شد، چون ساعت و تاریخ شمسی همیشه توی `turn` هست. اسکیمای فعلی: `tools/prompt_budget/tools.json`.
+> ابزارهای هم‌خانواده با یه پارامتر `action` ادغام شدن. `get_datetime` نداریم، چون ساعت و تاریخ شمسی همیشه توی `turn` هست. `open`, `notes`, `read_clipboard` مرحله ۲ فاز ۵ هستن.
 
-- ابزارها **فقط وقتی فرستاده می‌شن که مدل قابلیت `tools` داشته باشه** (از `/api/show`). در غیر این صورت چت عادی کار می‌کنه و تنظیمات توضیح می‌ده چرا ابزارها غیرفعالن.
-- حداکثر ۵ دور Tool Calling برای هر پیام.
-- `open` با هدفی که URL نباشه، فقط برنامه‌های لیست سفید و میانبرهای منوی Start رو باز می‌کنه. **اجرای دستور شل دلخواه وجود نداره.**
-- اگه کاربر «همیشه» رو بزنه، مجوز اون ابزار (یا اون برنامه خاص) ذخیره می‌شه.
+**حلقه** (برای هر پیام):
+
+1. ابزارها **فقط وقتی فرستاده می‌شن که مدل قابلیت `tools` داشته باشه** (`/api/show`). در حالت استاندارد همه ابزارهای مسدودنشده هر بار فرستاده می‌شن (پیشوند ثابت برای کش KV). در حالت فشرده (`num_ctx` < 8192) فقط ابزارهایی که روتر کلمات کلیدی پیدا کرده. بلوک `tools` پرامپت فقط وقتی اضافه می‌شه که درخواست ابزار داشته باشه.
+2. مدل جواب می‌ده. اگه `message.tool_calls` داشت: پیام assistant با `tool_calls` و بعد برای هر فراخوان یه `{"role":"tool","tool_name",...}` به‌ترتیب اضافه می‌شه و دوباره درخواست می‌ره. حداکثر ۴ فراخوان در هر دور، **حداکثر ۵ دور**. درخواست آخر بدون ابزار می‌ره تا مدل مجبور شه با کلمات جواب بده.
+3. متنی که مدل قبل از فراخوان گفته می‌مونه و دور بعد ادامه‌ش می‌ده (یه فاصله بینشون). فقط متن نهایی قابل‌دیدن ذخیره می‌شه. پیام‌های ابزار فقط توی درخواست‌های همون پیام هستن.
+4. نتیجه ابزار JSON کوتاهه (حداکثر ۳۰۰ / ۱۰۰۰ کاراکتر). برای رابط کاربری `tool_done{tool, ok, info}` فرستاده می‌شه.
+5. بودجه: ۱۵۰ / ۴۰۰ توکن برای دورهای ابزار از سهم تاریخچه کنار گذاشته می‌شه. اسکیماها توی تخمین و کالیبراسیون حساب می‌شن.
+
+**مجوزها:** ابزار ناشناخته → «there is no tool named». مسدود → «the user has turned this tool off». با تأیید → رویداد `tool_confirm{callId, tool, args}`، حباب بله / همیشه / نه، جواب با فرمان `tool_confirm{callId, answer}`. اگه ۲ دقیقه جواب نیاد یا پیام لغو بشه، یعنی «نه». «همیشه» برای بقیه همون پیام اعمال می‌شه و بعد از پیام به‌صورت `auto` در `settings.tools.permissions` ذخیره می‌شه.
+
+**یادآورها:** جدول `reminders` در SQLite (بعد از ری‌استارت هم می‌مونن). مدل فقط `in_minutes` یا `at` (ساعت محلی) می‌ده و همه حساب زمان در Rust انجام می‌شه. نخ پس‌زمینه هر ۲ ثانیه یادآورهای سررسیده رو برمی‌داره: Aura رو نشون می‌ده، رویداد `aura://reminder` می‌فرسته (دست تکون دادن، حباب، «دینگ» با WebAudio) و جمله رو به گفتگو اضافه می‌کنه (اگه پیامی در جریان باشه، بعد از تموم شدنش). یادآوری که بیشتر از ۲ دقیقه دیر شده (برنامه بسته بوده) می‌گه «یه کم دیر شد».
+
+**`memory`:** فکت انگلیسی با منبع `user` (حافظه پس‌زمینه بازنویسیش نمی‌کنه). اگه با موفقیت ذخیره بشه، اجرای فوری حافظه به خاطر «یادت باشه» دیگه لازم نیست. `forget` فقط وقتی پاک می‌کنه که یه فکت به‌وضوح بهترین تطابق باشه. وگرنه نزدیک‌ترین‌ها رو برمی‌گردونه تا Aura بپرسه کدوم.
+
+**`system_info`:** CPU و RAM و دیسک از `sysinfo` (چندسکویی). باتری روی ویندوز از `GetSystemPowerStatus`، روی لینوکس از `/sys/class/power_supply`.
+
+- `open` با هدفی که URL نباشه، فقط میانبرهای منوی Start رو باز می‌کنه. **اجرای دستور شل دلخواه وجود نداره.**
 
 ---
 

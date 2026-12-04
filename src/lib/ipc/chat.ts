@@ -46,11 +46,21 @@ export interface Budget {
   lastCached: number | null;
 }
 
+/** Tools Aura can use (src-tauri/src/tools). */
+export type ToolName = 'reminder' | 'memory' | 'system_info';
+
+/** The confirm bubble's answer; "always" stores the tool as allowed without asking. */
+export type ToolAnswer = 'yes' | 'always' | 'no';
+
 export type ChatEvent =
   | { type: 'start'; messageId: string; model: string }
   | { type: 'thinking' }
   | { type: 'delta'; text: string }
   | { type: 'history_trimmed'; dropped: number }
+  /** A tool needs the user's OK first: answer with `toolConfirm(callId, …)` (no answer in 2 min = no). */
+  | { type: 'tool_confirm'; callId: string; tool: string; args: Record<string, unknown> }
+  /** A tool ran (ok), failed or was refused. `info` is for the UI, e.g. a reminder's `{action, id, text, dueAt}`. */
+  | { type: 'tool_done'; tool: string; ok: boolean; info: Record<string, unknown> }
   | { type: 'done'; reason: EndReason; usage: Usage | null }
   | { type: 'error'; kind: ErrorKind; message: string };
 
@@ -115,6 +125,28 @@ export async function chatBudget(draft: { numCtx?: number; persona?: { userName:
 export async function moodGet(): Promise<Mood> {
   if (!isTauri) return mock.mood();
   return invoke<Mood>('mood_get');
+}
+
+/** The confirm bubble was answered. False if the question had already expired. */
+export async function toolConfirm(callId: string, answer: ToolAnswer): Promise<boolean> {
+  if (!isTauri) return mock.toolConfirm(callId, answer);
+  return invoke<boolean>('tool_confirm', { callId, answer });
+}
+
+/** A reminder is due (src-tauri/src/events.rs `ReminderDue`). Rust already showed Aura and stored `message`. */
+export interface ReminderDue {
+  id: number;
+  text: string;
+  /** The bubble's line ("⏰ یادت نره: …"). */
+  message: string;
+  dueAt: number;
+  /** Fired well after its time (the app wasn't running then). */
+  late: boolean;
+}
+
+export async function onReminder(cb: (r: ReminderDue) => void): Promise<UnlistenFn> {
+  if (!isTauri) return mock.onReminder(cb);
+  return listen<ReminderDue>(EVENTS.reminder, (e) => cb(e.payload));
 }
 
 /** Aura's mood changed (main window). */

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectLang, STRINGS } from './lang';
+import { detectLang, reminderTime, STRINGS } from './lang';
 import { emotionReaction } from './emotionMap';
 import { errorLine, readingTimeMs } from './lines';
 import { EMOTIONS } from './tags';
@@ -58,5 +58,15 @@ describe('lines', () => {
       for (const k of ['unreachable', 'too_long', 'timeout', 'provider'] as const) expect(errorLine(t, k, '', 'm')).not.toBe('');
       expect(errorLine(t, 'cancelled', '', 'm')).toBe('');
     }
+  });
+});
+
+describe('reminderTime', () => {
+  const now = new Date(2026, 10, 25, 14, 5).getTime(); // a Wednesday
+  it('shows only the time today, the weekday this week, else the date', () => {
+    expect(reminderTime(new Date(2026, 10, 25, 14, 25).getTime(), 'en', now)).toBe('14:25');
+    expect(reminderTime(new Date(2026, 10, 27, 9, 0).getTime(), 'en', now)).toBe('Friday 09:00');
+    expect(reminderTime(new Date(2026, 11, 24, 9, 0).getTime(), 'en', now)).toBe('24 Dec 09:00');
+    expect(reminderTime(new Date(2026, 10, 25, 14, 25).getTime(), 'fa', now)).toBe('۱۴:۲۵');
   });
 });

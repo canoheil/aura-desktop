@@ -20,7 +20,10 @@ vi.mock('../ipc/chat', () => ({
   chatBudget: vi.fn(async () => backend.budget),
   moodGet: vi.fn(async () => backend.mood),
   aiStatus: vi.fn(async () => ({ reachable: backend.reachable, version: '0.40.19', baseUrl: 'http://127.0.0.1:11434', model: '', error: null })),
+  toolConfirm: vi.fn(async () => true),
 }));
+
+vi.mock('./ding', () => ({ playDing: vi.fn(async () => {}) }));
 
 vi.mock('../ipc/settings', () => ({
   settingsOpen: vi.fn(async () => {}),
@@ -28,7 +31,9 @@ vi.mock('../ipc/settings', () => ({
 
 const { ChatController } = await import('./chat.svelte');
 const { settingsOpen } = await import('../ipc/settings');
-const { STRINGS } = await import('./lang');
+const { STRINGS, reminderTime } = await import('./lang');
+const { toolConfirm } = await import('../ipc/chat');
+const { playDing } = await import('./ding');
 
 let calls: string[];
 let chat: InstanceType<typeof ChatController>;
@@ -352,5 +357,85 @@ describe('ChatController', () => {
     chat.memoryChanged({ conversationCleared: true });
     emit({ type: 'delta', text: 'Hi.' });
     expect(chat.phase).not.toBe('idle');
+  });
+
+  // ── tools (phase 5) ──
+
+  it('asks in the bubble when a tool needs an OK, then goes on thinking', () => {
+    const emit = send('remember I like green tea');
+    emit({ type: 'start', messageId: 'a1', model: 'gemma4:e2b' });
+    emit({ type: 'tool_confirm', callId: 't9', tool: 'memory', args: { action: 'remember', fact: 'The user likes green tea.' } });
+    expect(chat.confirm).toEqual({ callId: 't9', question: 'Remember this?\n«The user likes green tea.»' });
+    expect(chat.bubble).toEqual({ text: '', typing: false, note: null, error: false });
+    vi.advanceTimersByTime(9000);
+    expect(chat.bubble?.note).toBeNull(); // no "waking up" over the question
+
+    chat.answerConfirm('always');
+    expect(toolConfirm).toHaveBeenLastCalledWith('t9', 'always');
+    expect(chat.confirm).toBeNull();
+    expect(chat.bubble).toBeNull(); // back to thinking
+    expect(chat.phase).toBe('waiting');
+    chat.answerConfirm('no'); // a second click does nothing
+    expect(toolConfirm).toHaveBeenCalledTimes(1);
+
+    emit({ type: 'tool_done', tool: 'memory', ok: true, info: { action: 'remember', fact: 'The user likes green tea.', new: true } });
+    emit({ type: 'delta', text: 'Noted.' });
+    emit({ type: 'done', reason: 'stop', usage: null });
+    vi.advanceTimersByTime(1500);
+    expect(chat.bubble).toEqual({ text: 'Noted.', typing: false, note: null, error: false });
+  });
+
+  it('a question under text already said, gone when the turn ends', () => {
+    const emit = send('یادت باشه چای سبز دوست دارم');
+    emit({ type: 'delta', text: 'باشه، ' });
+    vi.advanceTimersByTime(500);
+    emit({ type: 'tool_confirm', callId: 't1', tool: 'memory', args: { action: 'remember', fact: 'The user likes green tea.' } });
+    expect(chat.bubble?.text.trim()).toBe('باشه،'); // the text stays
+    expect(chat.confirm?.question.startsWith('اینو یادم بمونه؟')).toBe(true);
+    emit({ type: 'error', kind: 'cancelled', message: 'cancelled' });
+    expect(chat.confirm).toBeNull();
+  });
+
+  it('notes the time of a reminder it set under the reply', () => {
+    const now = Date.now();
+    const emit = send('remind me in 20 minutes to take the tea');
+    emit({ type: 'tool_done', tool: 'reminder', ok: true, info: { action: 'add', id: 1, text: 'take the tea', dueAt: now + 20 * 60_000 } });
+    emit({ type: 'delta', text: "Okay, I'll remind you at 14:25." });
+    emit({ type: 'done', reason: 'stop', usage: null });
+    vi.advanceTimersByTime(3000);
+    expect(chat.bubble?.note).toBe(`⏰ ${reminderTime(now + 20 * 60_000, 'en')}`);
+  });
+
+  it('says a due reminder with a wave and a ding — after the running reply', () => {
+    const r = { id: 3, text: 'چای', message: '⏰ یادت نره: چای', dueAt: 1, late: false };
+    chat.reminderDue(r);
+    vi.advanceTimersByTime(100);
+    expect(calls).toContain('greet');
+    expect(chat.bubble).toEqual({ text: r.message, typing: false, note: null, error: false });
+    expect(playDing).toHaveBeenCalledTimes(1);
+
+    calls = [];
+    const emit = send('hi');
+    chat.reminderDue({ ...r, id: 4, message: '⏰ Reminder: stretch' });
+    vi.advanceTimersByTime(500);
+    expect(calls).not.toContain('greet'); // not in the middle of a reply
+    emit({ type: 'delta', text: 'Hey.' });
+    emit({ type: 'done', reason: 'stop', usage: null });
+    vi.advanceTimersByTime(1000);
+    expect(chat.bubble?.text).toBe('Hey.');
+    vi.advanceTimersByTime(3000);
+    expect(chat.bubble?.text).toBe('⏰ Reminder: stretch');
+    expect(calls).toContain('greet');
+    expect(playDing).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(12_000);
+    expect(chat.bubble).not.toBeNull(); // a reminder stays readable longer than a reply
+  });
+
+  it('gathers reminders due at the same time into one bubble', () => {
+    chat.reminderDue({ id: 1, text: 'a', message: '⏰ Reminder: a', dueAt: 1, late: false });
+    chat.reminderDue({ id: 2, text: 'b', message: '⏰ Reminder: b', dueAt: 1, late: false });
+    vi.advanceTimersByTime(100);
+    expect(chat.bubble?.text).toBe('⏰ Reminder: a\n⏰ Reminder: b');
+    expect(calls.filter((c) => c === 'greet')).toHaveLength(1);
   });
 });

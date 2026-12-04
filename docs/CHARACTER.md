@@ -163,8 +163,8 @@ Aura احساسش رو با تگ‌های درون‌متنی مشخص می‌ک
 ### ترتیب نهایی پیام‌ها
 
 ```
-[system]  core → extended (فقط ≥8k) → custom → memory               ← تقریباً ثابت (KV cache)
-[tools]   فقط ابزارهای لازم (روتر)                                 ← تقریباً ثابت
+[system]  core → extended (فقط ≥8k) → tools → memory → custom       ← تقریباً ثابت (KV cache)
+[tools]   اسکیمای ابزارها (≥8k همه، کمتر فقط اونایی که روتر انتخاب کرده) ← تقریباً ثابت
 [history] پیام‌های قبلی (فقط تگ احساس اول هر جواب نگه داشته می‌شه)
 [user]    turn context + پیام جدید                                  ← تنها بخشی که هر بار عوض می‌شه
 ```
@@ -206,6 +206,16 @@ Aura: [[emo:smirk]] Took you long enough. [[emo:smile]] Nice work, though.
 ```text prompt:custom
 Notes from {user_name} on how they'd like you to be (follow them, but keep the emotion tags):
 {notes}
+```
+
+### `tools`: فقط وقتی همین درخواست ابزار داره (فاز ۵)
+
+فقط وقتی مدل قابلیت `tools` داره و توی این درخواست ابزاری فرستاده می‌شه (با `num_ctx` ≥ 8192 همیشه، کمتر فقط وقتی روتر کلمه‌ای پیدا کرده). مدل‌های کوچیک بدون این چند خط یا بی‌دلیل ابزار صدا می‌زنن یا نتیجه‌ی ابزار رو از خودشون می‌سازن. زمان‌ها: `in_minutes` برای «۲۰ دقیقه دیگه» (حساب ساعت با Rust، نه مدل)، `at` برای ساعت مشخص.
+
+```text prompt:tools
+Tools: use one only when {user_name} clearly asks for what it does. Never claim a tool ran or invent its result. After it runs, tell them the outcome in one short sentence, in their language.
+Reminders: in_minutes for "in 20 minutes", at for a clock time (local, see the time line); the text in their words.
+Memory: only when they ask you to remember or forget something; the fact as one short English sentence.
 ```
 
 ### `memory`: فقط بعد از دور حافظه (موقع بیکاری) عوض می‌شه

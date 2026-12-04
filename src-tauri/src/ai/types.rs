@@ -11,17 +11,61 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// A tool's result (phase 5). Only inside one turn's requests, never in the stored history.
+    Tool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: String,
+    /// Assistant: the tools the model called in this message (Ollama `tool_calls`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// Tool: which tool this result is from (Ollama `tool_name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Tool: the id of the call it answers, when the model gave one (Ollama `tool_call_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
     pub fn new(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: content.into() }
+        Self { role, content: content.into(), tool_calls: Vec::new(), tool_name: None, tool_call_id: None }
+    }
+
+    /// The model's message that called tools (sent back with the results in the next round).
+    pub fn tool_calls(content: impl Into<String>, calls: Vec<ToolCall>) -> Self {
+        Self { tool_calls: calls, ..Self::new(Role::Assistant, content) }
+    }
+
+    /// A tool's result for the model.
+    pub fn tool_result(call: &ToolCall, content: impl Into<String>) -> Self {
+        Self { tool_name: Some(call.function.name.clone()), tool_call_id: call.id.clone(), ..Self::new(Role::Tool, content) }
+    }
+}
+
+/// One tool call from the model (Ollama `message.tool_calls[]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub function: ToolFunction,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolFunction {
+    pub name: String,
+    /// A JSON object (models that send a string or nothing are normalized by the stream parser).
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+#[cfg(test)]
+impl ToolCall {
+    pub fn new(name: impl Into<String>, arguments: serde_json::Value) -> Self {
+        Self { id: None, function: ToolFunction { name: name.into(), arguments } }
     }
 }
 
@@ -44,6 +88,8 @@ pub struct ChatRequest {
     /// Structured output: a JSON schema the reply must follow (Ollama `format`). `None` for chat replies;
     /// the memory pass uses it.
     pub format: Option<serde_json::Value>,
+    /// Tool schemas offered to the model (Ollama `tools`, an array); `None` = no tools.
+    pub tools: Option<serde_json::Value>,
 }
 
 /// One decoded piece of a streamed reply, handed to the caller as it arrives.
@@ -52,6 +98,8 @@ pub enum Piece {
     /// The model is reasoning (`message.thinking`). Never shown, only used for the "thinking" animation.
     Thinking,
     Content(String),
+    /// The model called tools (Ollama sends them whole, usually at the end of the message).
+    ToolCalls(Vec<ToolCall>),
 }
 
 /// Returned by the piece callback: keep reading, or close the connection now (soft stop).
@@ -193,6 +241,10 @@ pub enum ChatEvent {
     Delta { text: String },
     /// History had to be shortened to fit the context window (shown as a quiet note).
     HistoryTrimmed { dropped: u32 },
+    /// A tool needs the user's OK first: the bubble asks (yes / always / no), answered with `tool_confirm`.
+    ToolConfirm { call_id: String, tool: String, args: serde_json::Value },
+    /// A tool ran, failed or was refused. `info` is for the UI only (e.g. a reminder's time), not the model.
+    ToolDone { tool: String, ok: bool, info: serde_json::Value },
     Done { reason: EndReason, usage: Option<Usage> },
     Error { kind: ErrorKind, message: String },
 }
@@ -226,5 +278,21 @@ mod tests {
     fn roles_are_lowercase() {
         let m = Message::new(Role::Assistant, "hi");
         assert_eq!(serde_json::to_value(m).unwrap(), json!({"role":"assistant","content":"hi"}));
+    }
+
+    #[test]
+    fn tool_messages_serialize_like_ollama_expects() {
+        let call = ToolCall::new("reminder", json!({"action": "add", "in_minutes": 20}));
+        let m = Message::tool_calls("", vec![call.clone()]);
+        assert_eq!(
+            serde_json::to_value(&m).unwrap(),
+            json!({"role":"assistant","content":"","tool_calls":[{"function":{"name":"reminder","arguments":{"action":"add","in_minutes":20}}}]})
+        );
+        let r = Message::tool_result(&ToolCall { id: Some("c1".into()), ..call }, r#"{"ok":true}"#);
+        assert_eq!(serde_json::to_value(r).unwrap(), json!({"role":"tool","content":"{\"ok\":true}","tool_name":"reminder","tool_call_id":"c1"}));
+        let ev = ChatEvent::ToolConfirm { call_id: "t1".into(), tool: "read_clipboard".into(), args: json!({}) };
+        assert_eq!(serde_json::to_value(ev).unwrap(), json!({"type":"tool_confirm","callId":"t1","tool":"read_clipboard","args":{}}));
+        let ev = ChatEvent::ToolDone { tool: "reminder".into(), ok: true, info: json!({"dueAt": 5}) };
+        assert_eq!(serde_json::to_value(ev).unwrap(), json!({"type":"tool_done","tool":"reminder","ok":true,"info":{"dueAt":5}}));
     }
 }

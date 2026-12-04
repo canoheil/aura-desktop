@@ -13,6 +13,7 @@ use crate::memory::{
 use crate::persona::Mood;
 use crate::probe::ProbeEvent;
 use crate::settings::{AiSettings, PersonaSettings, Settings, SettingsPatch};
+use crate::tools::Answer;
 use crate::{events, log_err, AppState, MAIN_WINDOW};
 use serde::Serialize;
 use std::time::{Duration, Instant};
@@ -79,8 +80,12 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, text: String, on_ev
     // Chat has priority over a scheduled or running memory pass (one GPU, one request at a time).
     state.memory_pass.cancel();
     let (turn_id, token) = chat.begin();
+    let app_events = app.clone();
     tauri::async_runtime::spawn(async move {
         let emit = move |ev: ChatEvent| {
+            if let ChatEvent::ToolDone { tool, ok: true, info } = &ev {
+                crate::after_tool(&app_events, tool, info);
+            }
             if let Err(e) = on_event.send(ev) {
                 eprintln!("[aura] chat: channel send failed: {e}");
             }
@@ -91,6 +96,9 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, text: String, on_ev
                 if let Some(model) = outcome.resolved_model {
                     eprintln!("[aura] chat: using model {model}");
                     crate::remember_model(&app, model);
+                }
+                if !outcome.always_allow.is_empty() {
+                    crate::allow_tools(&app, &outcome.always_allow);
                 }
                 // Still the newest turn (not replaced by another message): memory pass now or when idle.
                 if chat.finish(turn_id) {
@@ -104,6 +112,13 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, text: String, on_ev
         chat.finish(turn_id);
     });
     Ok(())
+}
+
+/// The confirm bubble's answer for a tool call ("yes" | "always" | "no"). False if the question is no longer
+/// open (the turn was cancelled or timed out).
+#[tauri::command]
+pub fn tool_confirm(state: State<'_, AppState>, call_id: String, answer: Answer) -> bool {
+    state.chat.toolbox().answer(&call_id, answer)
 }
 
 #[tauri::command]
@@ -229,7 +244,7 @@ pub fn chat_budget(state: State<'_, AppState>, num_ctx: Option<u32>, persona: Op
         None => conf.ai,
     };
     let persona = persona.map(PersonaSettings::sanitized).unwrap_or(conf.persona);
-    state.chat.budget(&ai, &persona, local_clock().local)
+    state.chat.budget(&ai, &persona, &conf.tools, local_clock().local)
 }
 
 /// Aura's mood right now (changes are also pushed as `aura://mood`).

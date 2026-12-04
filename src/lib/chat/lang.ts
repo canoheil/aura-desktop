@@ -23,6 +23,25 @@ export function systemLang(): Lang {
   return langs.some((l) => /^(fa|prs|tg)\b/i.test(l)) ? 'fa' : 'en';
 }
 
+/** The text a tool works on (a fact, a reminder), quoted on a new line for the confirm bubble. */
+function quoted(args: Record<string, unknown>): string {
+  const v = args.fact ?? args.text;
+  if (typeof v !== 'string' || !v.trim()) return '';
+  const t = v.trim();
+  return `\n«${t.length > 120 ? `${t.slice(0, 119)}…` : t}»`;
+}
+
+/** A reminder's time for the note: "14:25" today, else with the day ("Fri 09:00" / "جمعه ۹:۰۰"). */
+export function reminderTime(ms: number, lang: Lang, now = Date.now()): string {
+  const locale = lang === 'fa' ? 'fa-IR' : 'en-GB';
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
+  if (d.toDateString() === new Date(now).toDateString()) return time;
+  const days = (ms - now) / 86_400_000;
+  const day = days < 6 ? d.toLocaleDateString(locale, { weekday: 'long' }) : d.toLocaleDateString(locale, { month: 'short', day: 'numeric' });
+  return `${day} ${time}`;
+}
+
 export interface Strings {
   placeholder: string;
   send: string;
@@ -51,6 +70,16 @@ export interface Strings {
   /** Faint line under the bubble after a memory pass learned something; clicking opens the memory tab. */
   memoryHint: string;
   memoryHintTitle: string;
+  /** The confirm bubble when a tool asks first. */
+  confirm: {
+    question: (tool: string, args: Record<string, unknown>) => string;
+    yes: string;
+    always: string;
+    alwaysHint: string;
+    no: string;
+  };
+  /** Muted note under the reply after a reminder was set ("⏰ 14:25"). */
+  reminderSet: (when: string) => string;
   /** Aura's own lines for errors and notes (spoken in character, short). */
   err: {
     unreachable: string;
@@ -89,6 +118,28 @@ export const STRINGS: Record<Lang, Strings> = {
     openSettings: 'تنظیمات',
     memoryHint: 'یادم موند ✓',
     memoryHintTitle: 'دیدن چیزایی که یادمه',
+    confirm: {
+      question: (tool, args) => {
+        const q = quoted(args);
+        switch (`${tool}:${String(args.action ?? '')}`) {
+          case 'memory:forget':
+            return `اینو فراموش کنم؟${q}`;
+          case 'reminder:list':
+            return 'یادآورهات رو نگاه کنم؟';
+          case 'reminder:cancel':
+            return `این یادآور رو لغو کنم؟${q}`;
+        }
+        if (tool === 'memory') return `اینو یادم بمونه؟${q}`;
+        if (tool === 'reminder') return `یادآور بذارم؟${q}`;
+        if (tool === 'system_info') return 'وضعیت سیستمت رو نگاه کنم؟';
+        return `اجازه هست از «${tool}» استفاده کنم؟`;
+      },
+      yes: 'بله',
+      always: 'همیشه',
+      alwaysHint: 'از این به بعد برای این کار نپرس',
+      no: 'نه',
+    },
+    reminderSet: (when) => `⏰ ${when}`,
     err: {
       unreachable: 'به Ollama وصل نمی‌شم. روشنه؟',
       modelMissing: (m) => `مدل ${m || 'انتخاب‌شده'} نصب نیست. از تنظیمات دانلودش کن یا یکی دیگه انتخاب کن.`,
@@ -124,6 +175,28 @@ export const STRINGS: Record<Lang, Strings> = {
     openSettings: 'Settings',
     memoryHint: 'Noted ✓',
     memoryHintTitle: 'See what I remember',
+    confirm: {
+      question: (tool, args) => {
+        const q = quoted(args);
+        switch (`${tool}:${String(args.action ?? '')}`) {
+          case 'memory:forget':
+            return `Forget this?${q}`;
+          case 'reminder:list':
+            return 'Look at your reminders?';
+          case 'reminder:cancel':
+            return `Cancel this reminder?${q}`;
+        }
+        if (tool === 'memory') return `Remember this?${q}`;
+        if (tool === 'reminder') return `Set a reminder?${q}`;
+        if (tool === 'system_info') return 'Check how your PC is doing?';
+        return `May I use “${tool}”?`;
+      },
+      yes: 'Yes',
+      always: 'Always',
+      alwaysHint: "Don't ask again for this",
+      no: 'No',
+    },
+    reminderSet: (when) => `⏰ ${when}`,
     err: {
       unreachable: "I can't reach Ollama. Is it running?",
       modelMissing: (m) => `The model ${m || ''} isn't installed. Download it or pick another one in Settings.`.replace('  ', ' '),

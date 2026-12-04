@@ -19,6 +19,7 @@ export const EVENTS = {
   memoryLearned: 'aura://memory-learned',
   memoryChanged: 'aura://memory-changed',
   settingsTab: 'aura://settings-tab',
+  reminder: 'aura://reminder',
 } as const;
 
 export interface AppState {

@@ -76,6 +76,7 @@ fn conf(num_ctx: u32) -> ChatConfig {
     ChatConfig {
         ai: AiSettings { model: "gemma4:e2b".into(), num_ctx, ..AiSettings::default() },
         persona: PersonaSettings { user_name: "Kano".into(), notes: String::new() },
+        tools: Default::default(),
     }
 }
 
@@ -176,7 +177,7 @@ async fn a_pass_learns_facts_that_reach_the_prompt() {
     turn(&svc, &fake, &conf(8192), "چه خبر؟").await;
     let system = &fake.last_chat().messages[0].content;
     assert!(system.contains("About Kano:\n- Kano has a cat named Mochi."), "{system}");
-    assert!(svc.budget(&conf(8192).ai, &conf(8192).persona, clock().local).memory > 0);
+    assert!(svc.budget(&conf(8192).ai, &conf(8192).persona, &conf(8192).tools, clock().local).memory > 0);
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! Persistent user settings (`%APPDATA%\dev.canoheil.aura\settings.json`).
 
-use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::{collections::BTreeMap, fs, io, path::Path};
 
 /// Sizes offered in the tray menu.
 pub const SCALES: [f64; 4] = [0.75, 1.0, 1.25, 1.5];
@@ -19,6 +19,8 @@ pub struct Settings {
     pub position: Option<SavedPosition>,
     pub ai: AiSettings,
     pub persona: PersonaSettings,
+    /// Tool permissions (phase 5).
+    pub tools: ToolSettings,
     /// The first-run setup (find Ollama, pick or download a model) was finished or skipped. Until then the
     /// settings window opens in setup mode at startup.
     pub first_run_done: bool,
@@ -31,6 +33,7 @@ pub struct Settings {
 pub struct SettingsPatch {
     pub ai: Option<AiSettings>,
     pub persona: Option<PersonaSettings>,
+    pub tools: Option<ToolSettings>,
     pub first_run_done: Option<bool>,
 }
 
@@ -42,6 +45,54 @@ pub struct Changes {
     pub connection: bool,
     /// `first_run_done` went from false to true.
     pub first_run_completed: bool,
+}
+
+/// What Aura may do with a tool (docs/ARCHITECTURE.md "Tool Calling"): run it, ask first (the bubble's
+/// yes / always / no), or never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permission {
+    Auto,
+    Confirm,
+    Blocked,
+}
+
+/// Lenient: an unknown value in a hand-edited file means "ask first" instead of failing the whole file.
+impl<'de> Deserialize<'de> for Permission {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "blocked" => Self::Blocked,
+            _ => Self::Confirm,
+        })
+    }
+}
+
+/// Max entries in `ToolSettings::permissions` (a tool, or later one app of `open`, per entry).
+const MAX_PERMISSIONS: usize = 64;
+const MAX_PERMISSION_KEY_CHARS: usize = 80;
+
+/// Tool settings (phase 5). Only the user's choices are stored; a tool without an entry has its default
+/// permission (`tools::ToolSpec::default`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ToolSettings {
+    /// Tool name → permission ("همیشه" in the confirm bubble stores `auto`).
+    pub permissions: BTreeMap<String, Permission>,
+}
+
+impl ToolSettings {
+    pub fn sanitized(self) -> Self {
+        let permissions = self
+            .permissions
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_string(), v))
+            .filter(|(k, _)| !k.is_empty() && k.chars().count() <= MAX_PERMISSION_KEY_CHARS && !k.chars().any(char::is_control))
+            .take(MAX_PERMISSIONS)
+            .collect();
+        Self { permissions }
+    }
 }
 
 /// Ollama connection + generation settings (docs/AI_PROVIDERS.md, "تنظیمات").
@@ -204,6 +255,7 @@ impl Default for Settings {
             position: None,
             ai: AiSettings::default(),
             persona: PersonaSettings::default(),
+            tools: ToolSettings::default(),
             first_run_done: false,
         }
     }
@@ -220,6 +272,7 @@ impl Settings {
             self.persona.user_name = old_name;
         }
         self.persona = self.persona.sanitized();
+        self.tools = std::mem::take(&mut self.tools).sanitized();
         // Files from before the setup screen existed: a chosen model means Aura was already set up.
         if !self.ai.model.is_empty() {
             self.first_run_done = true;
@@ -236,6 +289,9 @@ impl Settings {
         }
         if let Some(persona) = patch.persona {
             self.persona = persona;
+        }
+        if let Some(tools) = patch.tools {
+            self.tools = tools;
         }
         if let Some(done) = patch.first_run_done {
             self.first_run_done = done;
@@ -403,7 +459,7 @@ mod tests {
         assert_eq!(s.persona, PersonaSettings { user_name: "Sara".into(), notes: "a\n\nb".into() });
 
         let ai = AiSettings { model: "gemma4:e4b".into(), num_ctx: 1, ..s.ai.clone() };
-        let c = s.apply(SettingsPatch { ai: Some(ai), persona: None, first_run_done: Some(true) });
+        let c = s.apply(SettingsPatch { ai: Some(ai), persona: None, tools: None, first_run_done: Some(true) });
         assert_eq!(c, Changes { any: true, connection: true, first_run_completed: true });
         assert_eq!(s.ai.num_ctx, 2048, "patches are sanitized");
         // Window state is never touched by the settings window.
@@ -425,6 +481,27 @@ mod tests {
         // an old name never overrides a set one
         let s: Settings = serde_json::from_str(r#"{"ai":{"userName":"Old"},"persona":{"userName":"New"}}"#).unwrap();
         assert_eq!(s.sanitized().persona.user_name, "New");
+    }
+
+    #[test]
+    fn tool_permissions_are_lenient_and_sanitized() {
+        let s: Settings = serde_json::from_str(
+            r#"{"tools":{"permissions":{"reminder":"blocked","memory":"AUTO","system_info":"ask"," ":"auto"}}}"#,
+        )
+        .unwrap();
+        let s = s.sanitized();
+        let p = &s.tools.permissions;
+        assert_eq!(p.get("reminder"), Some(&Permission::Blocked));
+        assert_eq!(p.get("memory"), Some(&Permission::Auto));
+        assert_eq!(p.get("system_info"), Some(&Permission::Confirm), "unknown values ask first");
+        assert_eq!(p.len(), 3, "empty names are dropped");
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["tools"]["permissions"]["reminder"], "blocked");
+        assert_eq!(Settings::default().tools, ToolSettings::default());
+        let mut s = Settings::default();
+        let tools = ToolSettings { permissions: [("system_info".to_string(), Permission::Confirm)].into() };
+        assert!(s.apply(SettingsPatch { tools: Some(tools.clone()), ..SettingsPatch::default() }).any);
+        assert_eq!(s.tools, tools);
     }
 
     #[test]

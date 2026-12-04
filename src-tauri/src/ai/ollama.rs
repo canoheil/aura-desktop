@@ -273,6 +273,9 @@ pub fn chat_body(req: &ChatRequest) -> Value {
     if let Some(format) = &req.format {
         body["format"] = format.clone();
     }
+    if let Some(tools) = req.tools.as_ref().filter(|t| t.as_array().is_some_and(|a| !a.is_empty())) {
+        body["tools"] = tools.clone();
+    }
     body
 }
 
@@ -508,6 +511,7 @@ mod tests {
             messages: vec![Message::new(Role::System, "s"), Message::new(Role::User, "سلام")],
             options: GenOptions { num_ctx: 8192, temperature: 0.8, num_predict: 200, keep_alive: "30m".into(), think: false },
             format: None,
+            tools: None,
         };
         let b = chat_body(&req);
         assert_eq!(b["stream"], json!(true));
@@ -520,8 +524,14 @@ mod tests {
         assert_eq!(b["messages"][1], json!({"role":"user","content":"سلام"}));
         assert!(b.get("format").is_none());
         let schema = json!({"type": "object"});
-        let b = chat_body(&ChatRequest { format: Some(schema.clone()), ..req });
+        assert!(b.get("tools").is_none());
+        let b = chat_body(&ChatRequest { format: Some(schema.clone()), ..req.clone() });
         assert_eq!(b["format"], schema);
+        let tools = json!([{"type": "function", "function": {"name": "system_info", "parameters": {"type": "object", "properties": {}}}}]);
+        let b = chat_body(&ChatRequest { tools: Some(tools.clone()), ..req.clone() });
+        assert_eq!(b["tools"], tools);
+        let b = chat_body(&ChatRequest { tools: Some(json!([])), ..req });
+        assert!(b.get("tools").is_none(), "an empty list is not sent");
     }
 
     #[test]
@@ -654,6 +664,7 @@ mod tests {
             messages: vec![Message::new(Role::User, "hi")],
             options: GenOptions { num_ctx: 4096, temperature: 0.8, num_predict: 200, keep_alive: "30m".into(), think: false },
             format: None,
+            tools: None,
         }
     }
 

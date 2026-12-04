@@ -27,6 +27,7 @@ struct Blocks {
     memory: String,
     custom: String,
     turn: String,
+    tools: String,
 }
 
 /// A Windows checkout may have CRLF line endings (git core.autocrlf); the fence parsing and the prompt
@@ -60,6 +61,7 @@ fn blocks() -> &'static Blocks {
             memory: get("memory"),
             custom: get("custom"),
             turn: get("turn"),
+            tools: get("tools"),
         }
     })
 }
@@ -108,14 +110,18 @@ pub fn memory_block(persona: &PersonaSettings, facts: &[&str], summary: &str) ->
     Some(out.join("\n"))
 }
 
-/// The system message. Stable across turns (only `num_ctx`, the persona settings and — after a memory
-/// pass — the memory block change it), so Ollama's KV cache can reuse it.
-pub fn system_prompt(persona: &PersonaSettings, num_ctx: u32, memory: Option<&str>) -> String {
+/// The system message. Stable across turns (only `num_ctx`, the persona settings, whether tools are
+/// offered and — after a memory pass — the memory block change it), so Ollama's KV cache can reuse it.
+/// `tools`: the request offers tools (phase 5): adds the `tools` block on how to use them.
+pub fn system_prompt(persona: &PersonaSettings, num_ctx: u32, memory: Option<&str>, tools: bool) -> String {
     let b = blocks();
     let name = display_name(persona);
     let mut parts = vec![fill(&b.core, &[("user_name", name)])];
     if num_ctx >= STANDARD_CTX && !b.extended.is_empty() {
         parts.push(fill(&b.extended, &[("user_name", name)]));
+    }
+    if tools && !b.tools.is_empty() {
+        parts.push(fill(&b.tools, &[("user_name", name)]));
     }
     if let Some(m) = memory.map(str::trim).filter(|m| !m.is_empty()) {
         parts.push(m.to_string());
@@ -200,22 +206,34 @@ mod tests {
         assert!(b.custom.contains("{notes}"));
         assert!(b.memory.contains("{facts}") && b.memory.contains("{summary}"));
         assert!(b.turn.contains("{local_datetime}"));
+        assert!(b.tools.starts_with("Tools:") && b.tools.contains("in_minutes"));
+    }
+
+    #[test]
+    fn the_tools_block_comes_only_with_tools_and_before_memory() {
+        let p = PersonaSettings { user_name: "Sara".into(), notes: "Call me boss.".into() };
+        let block = memory_block(&p, &["Sara has a cat."], "").unwrap();
+        let with = system_prompt(&p, 4096, Some(&block), true);
+        let (t, m) = (with.find("Tools: use one only when Sara").unwrap(), with.find("About Sara:").unwrap());
+        assert!(t < m && m < with.find("Notes from Sara").unwrap(), "{with}");
+        assert!(!with.contains('{'), "{with}");
+        assert!(!system_prompt(&p, 4096, Some(&block), false).contains("Tools:"));
     }
 
     #[test]
     fn user_notes_come_last_and_only_when_set() {
         let p = PersonaSettings { user_name: "Sara".into(), notes: "  Call me boss. Use {user_name} rarely.  ".into() };
-        let s = system_prompt(&p, 8192, None);
+        let s = system_prompt(&p, 8192, None, false);
         assert!(s.ends_with("Call me boss. Use {user_name} rarely."), "{s}");
         assert!(s.contains("Notes from Sara"));
-        assert!(!system_prompt(&persona("Sara"), 8192, None).contains("Notes from"));
+        assert!(!system_prompt(&persona("Sara"), 8192, None, false).contains("Notes from"));
         let blank = PersonaSettings { notes: " \n ".into(), ..persona("Sara") };
-        assert_eq!(system_prompt(&blank, 8192, None), system_prompt(&persona("Sara"), 8192, None));
+        assert_eq!(system_prompt(&blank, 8192, None, false), system_prompt(&persona("Sara"), 8192, None, false));
     }
 
     #[test]
     fn aura_is_a_long_time_companion_from_the_first_message() {
-        let p = system_prompt(&persona("Sara"), 8192, None);
+        let p = system_prompt(&persona("Sara"), 8192, None, false);
         assert!(p.contains("You've known Sara for a long time"));
         // no leftovers of the removed affection system
         for gone in ["Closeness", "[[aff", "only just met", "emotional distance"] {
@@ -225,7 +243,7 @@ mod tests {
 
     #[test]
     fn system_prompt_fills_every_placeholder() {
-        let p = system_prompt(&persona("Sara"), 8192, None);
+        let p = system_prompt(&persona("Sara"), 8192, None, false);
         assert!(p.starts_with("You are Aura, Sara's desktop companion"));
         assert!(p.contains("Examples of your voice"));
         assert!(!p.contains('{'), "unfilled placeholder in:\n{p}");
@@ -233,11 +251,11 @@ mod tests {
 
     #[test]
     fn compact_prompt_drops_extended_below_8k_and_handles_no_name() {
-        let p = system_prompt(&persona("  "), 4096, None);
+        let p = system_prompt(&persona("  "), 4096, None, false);
         assert!(p.starts_with("You are Aura, a desktop companion"));
         assert!(p.contains("You've known the user for a long time"));
         assert!(!p.contains("Examples of your voice"));
-        assert!(p.len() < system_prompt(&persona(""), 8192, None).len());
+        assert!(p.len() < system_prompt(&persona(""), 8192, None, false).len());
     }
 
     #[test]
@@ -254,10 +272,10 @@ mod tests {
     fn memory_goes_before_the_users_notes() {
         let p = PersonaSettings { user_name: "Sara".into(), notes: "Call me boss.".into() };
         let block = memory_block(&p, &["Sara has a cat."], "").unwrap();
-        let s = system_prompt(&p, 8192, Some(&block));
+        let s = system_prompt(&p, 8192, Some(&block), false);
         let (m, n) = (s.find("About Sara:").unwrap(), s.find("Notes from Sara").unwrap());
         assert!(s.find("Examples of your voice").unwrap() < m && m < n, "{s}");
-        assert_eq!(system_prompt(&p, 8192, Some("  ")), system_prompt(&p, 8192, None));
+        assert_eq!(system_prompt(&p, 8192, Some("  "), false), system_prompt(&p, 8192, None, false));
     }
 
     #[test]

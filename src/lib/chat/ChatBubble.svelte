@@ -1,7 +1,7 @@
 <script lang="ts">
   // Speech bubble beside Aura's head: the reply as it is typed, a caret while typing, an optional muted note.
   // After a memory pass learned something, a faint "یادم موند ✓" under it (on its own if no bubble is open);
-  // clicking it opens the memory tab.
+  // clicking it opens the memory tab. A tool that asks first shows its question here with بله / همیشه / نه.
   import { fade } from 'svelte/transition';
   import type { ChatController } from './chat.svelte';
 
@@ -16,6 +16,7 @@
   // Keep the newest line in view while typing.
   $effect(() => {
     void chat.bubble?.text;
+    void chat.confirm;
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
   });
 </script>
@@ -32,6 +33,17 @@
       {/if}
       {#if b.settings && !b.typing}
         <button class="action" type="button" onclick={() => chat.openSettings()}>{chat.t.openSettings}</button>
+      {/if}
+      {#if chat.confirm}
+        {@const c = chat.confirm}
+        <div class="confirm" class:below={!!b.text} role="group" aria-label={c.question}>
+          <p class="question" dir="auto">{c.question}</p>
+          <div class="choices">
+            <button class="action primary" type="button" onclick={() => chat.answerConfirm('yes')}>{chat.t.confirm.yes}</button>
+            <button class="action" type="button" title={chat.t.confirm.alwaysHint} onclick={() => chat.answerConfirm('always')}>{chat.t.confirm.always}</button>
+            <button class="action" type="button" onclick={() => chat.answerConfirm('no')}>{chat.t.confirm.no}</button>
+          </div>
+        </div>
       {/if}
     </div>
     {#if chat.memoryHint && !b.typing}
@@ -98,6 +110,28 @@
   }
   .action:hover {
     background: rgba(110, 139, 245, 0.3);
+  }
+  .confirm.below {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(185, 168, 240, 0.22);
+  }
+  .question {
+    font-size: 14px;
+  }
+  .choices {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .choices .action {
+    margin-top: 8px;
+  }
+  .action.primary {
+    background: rgba(110, 139, 245, 0.34);
+  }
+  .action.primary:hover {
+    background: rgba(110, 139, 245, 0.48);
   }
   p {
     margin: 0;

@@ -1,11 +1,11 @@
 //! Pure streaming helpers (no I/O, fully unit-tested):
 //! - `LineSplitter`: NDJSON framing over arbitrary byte chunks (lines and UTF-8 sequences may be split anywhere)
-//! - `parse_chat_line`: one Ollama `/api/chat` stream object → content / done / error
+//! - `parse_chat_line`: one Ollama `/api/chat` stream object → content / tool calls / done / error
 //! - `ReplyLimiter`: the soft stop — end the reply at the first sentence end after it got long enough
 //!   (docs/ARCHITECTURE.md, "کنترل طول جواب")
 //! - `compact_tags`: shrink a stored reply's inline tags before it's sent back to the model as history
 
-use super::types::{EndReason, Piece, Usage};
+use super::types::{EndReason, Piece, ToolCall, ToolFunction, Usage};
 use serde::Deserialize;
 
 // ───────────────────────────── NDJSON framing ─────────────────────────────
@@ -76,6 +76,29 @@ struct RawMessage {
     content: String,
     #[serde(default)]
     thinking: Option<String>,
+    /// Kept loose: one malformed call must not lose the whole line (see `tool_call_from`).
+    #[serde(default)]
+    tool_calls: Option<Vec<serde_json::Value>>,
+}
+
+/// One `tool_calls[]` entry → a `ToolCall` with object arguments. Some models send the arguments as a JSON
+/// string (OpenAI style) or leave them out; both are normalized. Entries without a name are dropped.
+fn tool_call_from(v: &serde_json::Value) -> Option<ToolCall> {
+    let f = v.get("function")?;
+    let name = f.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let arguments = match f.get("arguments") {
+        Some(serde_json::Value::Object(m)) => serde_json::Value::Object(m.clone()),
+        Some(serde_json::Value::String(s)) => match serde_json::from_str::<serde_json::Value>(s) {
+            Ok(obj @ serde_json::Value::Object(_)) => obj,
+            _ => serde_json::json!({}),
+        },
+        _ => serde_json::json!({}),
+    };
+    let id = v.get("id").and_then(|i| i.as_str()).filter(|i| !i.is_empty()).map(str::to_string);
+    Some(ToolCall { id, function: ToolFunction { name: name.to_string(), arguments } })
 }
 
 /// What one NDJSON line of `/api/chat` means.
@@ -97,6 +120,10 @@ pub fn parse_chat_line(line: &str) -> Result<ParsedLine, String> {
         }
         if !m.content.is_empty() {
             pieces.push(Piece::Content(m.content));
+        }
+        let calls: Vec<ToolCall> = m.tool_calls.iter().flatten().filter_map(tool_call_from).collect();
+        if !calls.is_empty() {
+            pieces.push(Piece::ToolCalls(calls));
         }
     }
     let done = raw.done.then(|| {
@@ -355,6 +382,28 @@ impl ReplyLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── tool calls ──
+
+    #[test]
+    fn tool_calls_are_parsed_and_normalized() {
+        let line = r#"{"message":{"role":"assistant","content":"","tool_calls":[
+            {"function":{"index":0,"name":"reminder","arguments":{"action":"add","in_minutes":20}}},
+            {"id":"call_1","function":{"name":"system_info","arguments":"{}"}},
+            {"function":{"name":"memory","arguments":"not json"}},
+            {"function":{"arguments":{}}},
+            "garbage"
+        ]},"done":false}"#;
+        let p = parse_chat_line(line).unwrap();
+        let Piece::ToolCalls(calls) = &p.pieces[0] else { panic!("{:?}", p.pieces) };
+        assert_eq!(calls.len(), 3, "the nameless and garbage entries are dropped");
+        assert_eq!(calls[0], ToolCall::new("reminder", serde_json::json!({"action":"add","in_minutes":20})));
+        assert_eq!(calls[1].id.as_deref(), Some("call_1"));
+        assert_eq!(calls[1].function.arguments, serde_json::json!({}));
+        assert_eq!(calls[2].function.arguments, serde_json::json!({}));
+        let none = parse_chat_line(r#"{"message":{"content":"hi","tool_calls":[]}}"#).unwrap();
+        assert_eq!(none.pieces, vec![Piece::Content("hi".into())]);
+    }
 
     // ── LineSplitter ──
 

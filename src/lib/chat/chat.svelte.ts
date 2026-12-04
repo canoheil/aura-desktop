@@ -11,6 +11,11 @@
 // Memory (phase 4): the conversation is stored by Rust and continues after a restart (the history is loaded
 // on start); when a background memory pass learns something, a faint "یادم موند ✓" shows under the bubble.
 //
+// Tools (phase 5): Rust runs them inside the turn. One that has to ask first shows its question in the bubble
+// with بله / همیشه / نه (no answer in 2 minutes = no); a reminder that was set adds "⏰ 14:25" under the reply.
+// When a reminder is due, Rust shows Aura and sends `aura://reminder`: she waves, says it, and a soft ding
+// plays (after the running reply, if one is running).
+//
 // At rest the halo shows Aura's mood (Rust `persona::MoodTracker`, pushed as `aura://mood`): the feeling of
 // her recent replies for ~10 minutes, sleepy late at night. A reply's own feeling shows first, for a moment.
 import type { BaseState } from '../character/Director';
@@ -31,12 +36,16 @@ import {
   type ErrorKind,
   type HistoryEntry,
   type Mood,
+  type ReminderDue,
+  type ToolAnswer,
+  toolConfirm,
 } from '../ipc/chat';
+import { playDing } from './ding';
 import type { MemoryChanged } from '../ipc/memory';
 import { inputFill } from './budget';
 import { settingsOpen } from '../ipc/settings';
 import { emotionReaction, type EmotionAction, type EmotionReaction } from './emotionMap';
-import { detectLang, STRINGS, systemLang, type Lang, type Strings } from './lang';
+import { detectLang, reminderTime, STRINGS, systemLang, type Lang, type Strings } from './lang';
 import { errorLine, readingTimeMs } from './lines';
 import { TagStream, type Tag } from './tags';
 import { Typewriter } from './typewriter';
@@ -62,6 +71,12 @@ export interface Bubble {
   settings?: boolean;
 }
 
+/** A tool waiting for the user's OK (shown in the bubble). */
+export interface ToolQuestion {
+  callId: string;
+  question: string;
+}
+
 export const MAX_INPUT = 2000;
 
 /** The halo at rest for a mood (there is no "sad" halo: sadness shows in the animation only). */
@@ -83,6 +98,12 @@ const MOOD_HOLD_MS = 8000;
 /** The "یادم موند ✓" hint stays at least this long (longer while the bubble it belongs to is open). */
 const MEMORY_HINT_MS = 8000;
 const SELF_CLEAR_ECHO_MS = 2000;
+/** A due reminder stays readable a while longer than a reply (the user may be away from the screen). */
+const REMINDER_EXTRA_MS = 12_000;
+/** Reminders that came during a reply are said this long after it finished. */
+const REMINDER_AFTER_TURN_MS = 2500;
+/** Several reminders due at once arrive as separate events: gathered into one bubble. */
+const REMINDER_GATHER_MS = 60;
 
 export class ChatController {
   inputOpen = $state(false);
@@ -104,6 +125,8 @@ export class ChatController {
   focusRequest = $state(0);
   /** A memory pass just learned something: the "یادم موند ✓" hint (facts as stored, for the tooltip). */
   memoryHint = $state<string[] | null>(null);
+  /** A tool asks before it runs (بله / همیشه / نه). */
+  confirm = $state<ToolQuestion | null>(null);
   readonly t: Strings = $derived(STRINGS[this.lang]);
   /** Draft size relative to what the model can take (> 1 = too long to send). */
   readonly inputFill: number = $derived(inputFill(this.draft, this.budget));
@@ -124,7 +147,11 @@ export class ChatController {
   private reaction: EmotionReaction | null = null;
   private raf = 0;
   private lastFrame = 0;
-  private timers = { listen: 0, waking: 0, hide: 0, mood: 0, poll: 0, hint: 0 };
+  private timers = { listen: 0, waking: 0, hide: 0, mood: 0, poll: 0, hint: 0, reminder: 0 };
+  /** Muted line for the end of this reply (a reminder that was set). */
+  private turnNote: string | null = null;
+  /** Due reminders not said yet (a reply was running, or more are arriving). */
+  private reminders: ReminderDue[] = [];
   /** When this window last cleared the conversation itself (to ignore the echo of `aura://memory-changed`). */
   private clearedAt = 0;
   private disposed = false;
@@ -210,6 +237,8 @@ export class ChatController {
     this.streamDone = false;
     this.endReason = null;
     this.reaction = null;
+    this.turnNote = null;
+    this.confirm = null;
     clearTimeout(this.timers.hide);
     clearTimeout(this.timers.mood);
     this.holding = false;
@@ -246,7 +275,21 @@ export class ChatController {
       case 'history_trimmed':
         console.info(`[aura] ${e.dropped} old messages left the model's context window`);
         break;
+      case 'tool_confirm':
+        clearTimeout(this.timers.waking);
+        this.confirm = { callId: e.callId, question: this.t.confirm.question(e.tool, e.args ?? {}) };
+        // Waiting (no text yet): the question replaces "waking up…"; while talking it goes under the text.
+        if (this.phase === 'waiting') this.bubble = { text: '', typing: false, note: null, error: false };
+        break;
+      case 'tool_done':
+        this.confirm = null;
+        if (!e.ok) console.info(`[aura] tool ${e.tool} failed or was refused`, e.info);
+        else if (e.tool === 'reminder' && e.info.action === 'add' && typeof e.info.dueAt === 'number') {
+          this.turnNote = this.t.reminderSet(reminderTime(e.info.dueAt, this.lang));
+        }
+        break;
       case 'done':
+        this.confirm = null;
         this.onText(this.tags.flush());
         this.streamDone = true;
         this.endReason = e.reason;
@@ -258,9 +301,24 @@ export class ChatController {
         void this.refreshBudget();
         break;
       case 'error':
+        this.confirm = null;
         this.onError(e.kind, e.message);
         break;
     }
+  }
+
+  /** The confirm bubble was answered (Rust continues the turn either way). */
+  answerConfirm(answer: ToolAnswer): void {
+    const c = this.confirm;
+    if (!c) return;
+    this.confirm = null;
+    // Nothing said yet: back to thinking until the reply starts.
+    if (this.phase === 'waiting' && this.bubble && !this.bubble.text) this.bubble = null;
+    toolConfirm(c.callId, answer)
+      .then((open) => {
+        if (!open) console.info('[aura] the tool question had already expired');
+      })
+      .catch((e) => console.warn('[aura] tool_confirm failed', e));
   }
 
   private onText({ text, tags }: { text: string; tags: Tag[] }): void {
@@ -305,7 +363,7 @@ export class ChatController {
 
   private finishTurn(): void {
     const text = this.writer.text.trim();
-    const note = this.endReason === 'incomplete' ? this.t.err.incomplete : null;
+    const note = this.endReason === 'incomplete' ? this.t.err.incomplete : this.turnNote;
     this.bubble = { text: text || this.t.err.empty, typing: false, note, error: false };
     this.endTurn(this.reaction?.halo ?? 'calm');
   }
@@ -343,6 +401,7 @@ export class ChatController {
     this.hooks.setBase(this.draft.trim() ? 'listening' : 'idle');
     this.hold(feeling);
     this.scheduleHide(readingTimeMs(this.bubble?.text.length ?? 0));
+    if (this.reminders.length) this.scheduleReminders(REMINDER_AFTER_TURN_MS);
   }
 
   /** Shows `halo` for MOOD_HOLD_MS (if it differs from the resting one), then the mood again. */
@@ -410,6 +469,32 @@ export class ChatController {
     void settingsOpen();
   }
 
+  // ───────────────────────────── reminders ─────────────────────────────
+
+  /** `aura://reminder`: Rust already showed the window and stored the line in the conversation. */
+  reminderDue(r: ReminderDue): void {
+    if (this.disposed) return;
+    this.reminders.push(r);
+    if (this.phase === 'idle') this.scheduleReminders(REMINDER_GATHER_MS); // else: after the reply (endTurn)
+  }
+
+  private scheduleReminders(ms: number): void {
+    clearTimeout(this.timers.reminder);
+    this.timers.reminder = window.setTimeout(() => this.sayReminders(), ms);
+  }
+
+  private sayReminders(): void {
+    if (this.disposed || !this.reminders.length || this.phase !== 'idle') return;
+    const text = this.reminders.map((r) => r.message).join('\n');
+    this.reminders = [];
+    this.hooks.greet();
+    this.hold('happy');
+    this.bubble = { text, typing: false, note: null, error: false };
+    this.scheduleHide(readingTimeMs(text.length) + REMINDER_EXTRA_MS);
+    void playDing();
+    if (this.historyOpen) void this.refreshHistory();
+  }
+
   // ───────────────────────────── memory ─────────────────────────────
 
   /** `aura://memory-learned`: show the hint (not over a reply that is still being typed). */
@@ -454,6 +539,7 @@ export class ChatController {
     this.turn++; // ignore events of a reply that was running
     this.writer.finishNow();
     this.bubble = null;
+    this.confirm = null;
     this.hideMemoryHint();
     if (this.phase !== 'idle') this.endTurn('calm');
     this.history = [];
@@ -495,6 +581,7 @@ export class ChatController {
     await historyFreshStart();
     this.turn++; // a running reply is cancelled by Rust; ignore its events
     this.writer.finishNow();
+    this.confirm = null;
     if (this.phase !== 'idle') {
       this.bubble = null;
       this.endTurn('calm');

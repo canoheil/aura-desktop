@@ -6,7 +6,7 @@
   import { ChatController } from './lib/chat/chat.svelte';
   import type { SpriteRenderer } from './lib/character/SpriteRenderer';
   import { frontendReady, getAppState, isTauri, onScale, onVisibility } from './lib/ipc';
-  import { onMood, onOpenChat } from './lib/ipc/chat';
+  import { onMood, onOpenChat, onReminder } from './lib/ipc/chat';
   import { onMemoryChanged, onMemoryLearned } from './lib/ipc/memory';
   import { onAiStatus, onFirstHello } from './lib/ipc/settings';
 
@@ -35,6 +35,7 @@
       unlisteners.push(await onMood((m) => chat?.setMood(m)));
       unlisteners.push(await onMemoryLearned((e) => chat?.memoryLearned(e.facts)));
       unlisteners.push(await onMemoryChanged((e) => chat?.memoryChanged(e)));
+      unlisteners.push(await onReminder((r) => chat?.reminderDue(r)));
     })();
     const onBlur = () => chat?.blurred();
     window.addEventListener('blur', onBlur);

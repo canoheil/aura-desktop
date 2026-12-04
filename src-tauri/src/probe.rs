@@ -180,7 +180,7 @@ pub async fn run(
         vision: has_cap(caps.as_ref(), "vision"),
         context_length: caps.as_ref().and_then(|c| c.context_length),
     });
-    let system = Message::new(Role::System, persona::system_prompt(persona_cfg, options.num_ctx, None));
+    let system = Message::new(Role::System, persona::system_prompt(persona_cfg, options.num_ctx, None, false));
 
     for (lang, prompt) in SAMPLES {
         emit(ProbeEvent::SampleStart { lang, prompt: prompt.to_string() });
@@ -189,6 +189,7 @@ pub async fn run(
             messages: vec![system.clone(), Message::new(Role::User, format!("{}\n{prompt}", persona::turn_line(now, Mood::Neutral, false)))],
             options: options.clone(),
             format: None,
+            tools: None,
         };
         let mut reply = String::new();
         let mut limiter = ReplyLimiter::new(soft_limit(limits));
@@ -217,6 +218,8 @@ pub async fn run(
                     }
                     flow
                 }
+                // No tools are offered in the probe.
+                Piece::ToolCalls(_) => Flow::Continue,
             })
             .await;
         let total_ms = started.elapsed().as_millis() as u64;

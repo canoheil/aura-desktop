@@ -8,6 +8,11 @@
 //! token ratio from Ollama's real prompt count, update the mood. A prompt that still doesn't fit (Ollama
 //! refuses because we send `truncate: false`) drops the oldest 40% of the window and retries once.
 //!
+//! Tools (phase 5, src/tools): with a model that has the `tools` capability, the request carries tool
+//! schemas. When the reply calls tools, they run (after the user's OK if their permission says so), their
+//! results go back to the model in the same turn, and it continues — at most `tools::MAX_ROUNDS` times.
+//! Only the visible text is stored; the tool messages live in this turn's requests only.
+//!
 //! Memory (src/memory): the system prompt carries the `memory` block (facts + summary). Messages that leave
 //! the window are marked in the store ("window_after"); the memory pass folds them into the summary. When
 //! the window passes 70% of its budget, `compaction_target` tells the pass which oldest 40% to fold early,
@@ -28,8 +33,9 @@ use crate::ai::{
 };
 use crate::memory::{self, store::Store};
 use crate::persona::{self, Mood, MoodTracker, ReplyMode};
-use crate::settings::{AiSettings, PersonaSettings, ReplyLimits};
+use crate::settings::{AiSettings, Permission, PersonaSettings, ReplyLimits, ToolSettings};
 use crate::tokens::{estimate_tokens, message_tokens, messages_tokens, scaled, Calibrator};
+use crate::tools::{self, Answer, ToolCtx, ToolOutput, Toolbox};
 use chrono::NaiveDateTime;
 use serde::Serialize;
 use std::{
@@ -62,6 +68,10 @@ const MIN_CTX: u32 = 2048;
 const COMPACT_AT: f32 = 0.7;
 /// Compaction only once the window has at least this many entries.
 const COMPACT_MIN_ENTRIES: usize = 4;
+/// Room kept free in the history budget for this turn's tool calls and results (raw tokens), when tools
+/// are offered.
+const TOOL_ROUNDS_RESERVE_COMPACT: usize = 150;
+const TOOL_ROUNDS_RESERVE_STANDARD: usize = 400;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,6 +91,7 @@ pub struct HistoryEntry {
 pub struct ChatConfig {
     pub ai: AiSettings,
     pub persona: PersonaSettings,
+    pub tools: ToolSettings,
 }
 
 /// Wall clock for one turn (injected for tests).
@@ -97,6 +108,8 @@ pub struct TurnOutcome {
     /// Run the memory pass right after this reply (compaction due, messages left the window unsummarized,
     /// or the user asked Aura to remember something), not only after the idle delay.
     pub memory_now: bool,
+    /// Tools the user answered "همیشه" for: store them as `auto`.
+    pub always_allow: Vec<String>,
 }
 
 /// The history panel's view: every entry, and where the part still sent to the model begins.
@@ -126,7 +139,8 @@ pub struct Budget {
     pub persona: u32,
     /// The `memory` block (facts + summary).
     pub memory: u32,
-    /// Phase 5; always 0 for now.
+    /// Tool schemas + the `tools` prompt block (standard context; in compact mode tools are only sent with
+    /// the messages that need them, so 0 here).
     pub tools: u32,
     /// The part of the conversation that would be sent now.
     pub history: u32,
@@ -179,6 +193,7 @@ pub struct ChatService {
     store: Option<Arc<Store>>,
     /// Unreadable memory-pass answers in a row (see `memory::run_pass`).
     pub(crate) pass_failures: AtomicU32,
+    tools: Toolbox,
 }
 
 /// Prompt budget for one request: `room` = what's left for history + the new message.
@@ -260,6 +275,16 @@ pub async fn resolve_model(provider: &dyn ChatProvider, cfg: &AiSettings) -> Res
         Some(m) => Ok((m.clone(), Some(m))),
         None => Err(AiError::new(ErrorKind::ModelMissing, "no models installed")),
     }
+}
+
+/// Can the model call tools (Ollama `capabilities` has "tools")? Unknown caps: no.
+pub fn supports_tools(caps: Option<&ModelCaps>) -> bool {
+    caps.is_some_and(|c| c.capabilities.iter().any(|x| x == "tools"))
+}
+
+/// Prompt tokens of a `tools` array (raw estimate of its JSON; Ollama renders it into the template).
+pub fn tools_tokens(tools: &serde_json::Value) -> usize {
+    estimate_tokens(&tools.to_string())
 }
 
 pub(crate) fn soft_limit(limits: ReplyLimits) -> SoftLimit {
@@ -368,7 +393,7 @@ impl ChatService {
         // Message ids continue after the stored ones (they are unique in the database, and two runs may
         // share a millisecond in tests).
         let seq = store.max_message_id().map(|n| n.max(0) as u64 + 1).unwrap_or(1);
-        let svc = Self { store: Some(store), seq: AtomicU64::new(seq), ..Self::default() };
+        let svc = Self { tools: Toolbox::new(Some(store.clone())), store: Some(store), seq: AtomicU64::new(seq), ..Self::default() };
         if let Ok(mut i) = svc.inner.lock() {
             i.window_start = loaded.iter().position(|m| m.id > window_after).unwrap_or(loaded.len());
             if let Some(last) = loaded.iter().rev().find(|m| m.entry.role == Role::Assistant) {
@@ -384,6 +409,21 @@ impl ChatService {
 
     pub(crate) fn store(&self) -> Option<&Arc<Store>> {
         self.store.as_ref()
+    }
+
+    /// The tools (the confirm bubble's answers go to `toolbox().answer`).
+    pub(crate) fn toolbox(&self) -> &Toolbox {
+        &self.tools
+    }
+
+    /// Adds a line Aura said on her own (a due reminder) to the conversation. False while a turn or the
+    /// memory pass is running — the caller tries again later (during a turn the newest entry must stay
+    /// its user message).
+    pub fn add_notice(&self, text: &str, ts_ms: i64) -> bool {
+        let Ok(_turn) = self.turn_lock.try_lock() else { return false };
+        let Some(generation) = self.inner.lock().ok().map(|i| i.generation) else { return false };
+        let entry = HistoryEntry { id: self.next_id("r", ts_ms), role: Role::Assistant, text: text.to_string(), ts: ts_ms, partial: false };
+        self.push(entry, generation)
     }
 
     /// Waits until no turn is running and keeps others out (the memory pass).
@@ -453,11 +493,12 @@ impl ChatService {
         memory::prompt_block(persona_cfg, &facts, &summary, compact)
     }
 
-    /// After a reply: should the memory pass run right away?
-    fn memory_due_now(&self, text: &str) -> bool {
+    /// After a reply: should the memory pass run right away? (`remembered`: the memory tool already stored
+    /// what the user asked to remember, so "یادت باشه" alone is no reason.)
+    fn memory_due_now(&self, text: &str, remembered: bool) -> bool {
         let Some(store) = &self.store else { return false };
         let pending = store.markers().is_ok_and(|m| m.window_after > m.summary_upto);
-        pending || memory::asks_to_remember(text) || self.compaction_target().is_some()
+        pending || (!remembered && memory::asks_to_remember(text)) || self.compaction_target().is_some()
     }
 
     #[cfg(test)]
@@ -545,7 +586,7 @@ impl ChatService {
 
     /// Learns the token ratio from Ollama's real prompt size and keeps the numbers for the budget chart.
     fn learn_usage(&self, key: &str, req: &ChatRequest, usage: Usage) {
-        let estimated = messages_tokens(&req.messages);
+        let estimated = messages_tokens(&req.messages) + req.tools.as_ref().map_or(0, tools_tokens);
         let ratio = self.calibration.observe(key, estimated, usage.prompt, usage.cached);
         let num_ctx = req.options.num_ctx;
         if usage.prompt as f32 > num_ctx as f32 * PROMPT_WARN_SHARE {
@@ -570,17 +611,23 @@ impl ChatService {
 
     /// Where the context of the next chat-mode turn would go, for these settings (the settings window passes
     /// its unsaved draft). Never asks the server: uses the caps and calibration learned so far.
-    pub fn budget(&self, cfg: &AiSettings, persona_cfg: &PersonaSettings, local: NaiveDateTime) -> Budget {
+    pub fn budget(&self, cfg: &AiSettings, persona_cfg: &PersonaSettings, tools_cfg: &ToolSettings, local: NaiveDateTime) -> Budget {
         let key = caps_key(&cfg.base_url, &cfg.model);
         let caps = if cfg.model.is_empty() { None } else { self.known_caps(&key) };
         let num_ctx = effective_num_ctx(cfg.num_ctx, caps.as_ref().and_then(|c| c.context_length));
         let compact = num_ctx < persona::STANDARD_CTX;
         let ratio = self.calibration.ratio(&key);
         let memory_text = self.memory_block(persona_cfg, compact);
-        let base = message_tokens(&Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx, None)));
-        let system = message_tokens(&Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx, memory_text.as_deref())));
+        // Tools as a standard-context turn sends them (every allowed one, every turn).
+        let tool_specs = if supports_tools(caps.as_ref()) && !compact { tools::allowed(tools_cfg) } else { Vec::new() };
+        let offer = !tool_specs.is_empty();
+        let schema_tokens = if offer { tools_tokens(&tools::schemas(&tool_specs)) } else { 0 };
+        let prompt = |memory: Option<&str>, tools: bool| message_tokens(&Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx, memory, tools)));
+        let base = prompt(None, false);
+        let with_tools = prompt(None, offer);
+        let system = prompt(memory_text.as_deref(), offer);
         let reply = cfg.reply.chat.num_predict;
-        let r = room_for(num_ctx, system, reply, ratio);
+        let r = room_for(num_ctx, system + schema_tokens, reply, ratio);
         let turn_overhead = scaled(message_tokens(&Message::new(Role::User, format!("{}\n", persona::turn_line(local, Mood::Neutral, false)))), ratio);
         let history = self
             .inner
@@ -600,9 +647,8 @@ impl ChatService {
             safety: n(r.safety),
             reply,
             persona: n(scaled(base, ratio)),
-            // r.persona = the whole system message (memory included), scaled
-            memory: n(r.persona.saturating_sub(scaled(base, ratio))),
-            tools: 0,
+            memory: n(scaled(system.saturating_sub(with_tools), ratio)),
+            tools: n(scaled(with_tools.saturating_sub(base) + schema_tokens, ratio)),
             history: n(scaled(history, ratio)),
             room: n(r.room),
             turn_overhead: n(turn_overhead),
@@ -787,18 +833,23 @@ impl ChatService {
         let compact = num_ctx < persona::STANDARD_CTX;
         let ratio = self.calibration.ratio(&key);
 
+        // ── tools ──
+        let tool_specs = if supports_tools(caps.as_ref()) { tools::offered(&conf.tools, &text, compact) } else { Vec::new() };
+        let tools_json = (!tool_specs.is_empty()).then(|| tools::schemas(&tool_specs));
+        let tools_raw = tools_json.as_ref().map_or(0, tools_tokens);
+
         // ── prompt ──
         let mood = self.mood(clock.local, clock.ts_ms);
         let brief = mode == ReplyMode::Chat && self.wants_brief();
         let memory_text = self.memory_block(persona_cfg, compact);
-        let system = Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx, memory_text.as_deref()));
+        let system = Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx, memory_text.as_deref(), tools_json.is_some()));
         let mut line = persona::turn_line(clock.local, mood, brief);
         // Back after a long break (e.g. the next day): Aura knows the last messages are old.
         if let Some(gap) = prev_ts.and_then(|t| persona::gap_note(clock.ts_ms - t)) {
             line = format!("{line} {gap}");
         }
         let turn = Message::new(Role::User, format!("{line}\n{text}"));
-        let room = room_for(num_ctx, message_tokens(&system), limits.num_predict, ratio).room;
+        let room = room_for(num_ctx, message_tokens(&system) + tools_raw, limits.num_predict, ratio).room;
         let turn_cost = scaled(message_tokens(&turn), ratio);
         if turn_cost > room / 2 {
             // Pasted walls of text: refused before anything is sent (the UI warns earlier, this is the guard).
@@ -806,8 +857,13 @@ impl ChatService {
             emit(ChatEvent::Error { kind: ErrorKind::InputTooLong, message: format!("message needs ~{turn_cost} tokens, limit {}", room / 2) });
             return outcome;
         }
+        let reserve = match (tools_json.is_some(), compact) {
+            (false, _) => 0,
+            (true, true) => scaled(TOOL_ROUNDS_RESERVE_COMPACT, ratio),
+            (true, false) => scaled(TOOL_ROUNDS_RESERVE_STANDARD, ratio),
+        };
         // fit_window counts raw estimates
-        let budget = ((room - turn_cost) as f32 / ratio) as usize;
+        let budget = (room.saturating_sub(turn_cost + reserve) as f32 / ratio) as usize;
         if let Ok(mut i) = self.inner.lock() {
             i.history_budget = Some((budget, compact));
         }
@@ -816,20 +872,32 @@ impl ChatService {
         emit(ChatEvent::Start { message_id: message_id.clone(), model: model.clone() });
 
         let mut retried = false;
+        // This turn's tool calls and results, sent after the user's message in every later round.
+        let mut rounds: Vec<Message> = Vec::new();
+        let mut round = 0usize;
+        let mut remembered = false;
+        // The visible reply over all rounds (text before a tool call stays; the next round continues it).
+        let mut reply = String::new();
+        let mut limiter = ReplyLimiter::new(soft_limit(limits));
+        let mut thinking_sent = false;
         loop {
             let (history, dropped) = self.history_for_model(budget, compact);
             if dropped > 0 {
                 emit(ChatEvent::HistoryTrimmed { dropped: dropped as u32 });
             }
-            let mut messages = Vec::with_capacity(history.len() + 2);
+            let mut messages = Vec::with_capacity(history.len() + 2 + rounds.len());
             messages.push(system.clone());
             messages.extend(history);
             messages.push(turn.clone());
-            let req = ChatRequest { model: model.clone(), messages, options: options.clone(), format: None };
+            messages.extend(rounds.iter().cloned());
+            // The last round carries no tools: the model has to answer in words.
+            let offer = if round < tools::MAX_ROUNDS { tools_json.clone() } else { None };
+            let req = ChatRequest { model: model.clone(), messages, options: options.clone(), format: None, tools: offer };
 
-            let mut reply = String::new();
-            let mut limiter = ReplyLimiter::new(soft_limit(limits));
-            let mut thinking_sent = false;
+            let mut round_text = String::new();
+            let mut calls: Vec<ToolCall> = Vec::new();
+            // Text after a tool round continues the earlier text: keep a space between them.
+            let needs_gap = !reply.is_empty() && !reply.ends_with(char::is_whitespace);
             let result = provider
                 .chat(&req, &cancel, &mut |piece| match piece {
                     Piece::Thinking => {
@@ -839,21 +907,27 @@ impl ChatService {
                         }
                         Flow::Continue
                     }
-                    Piece::Content(t) => match limiter.feed(&t) {
-                        Some(cut) => {
-                            let kept = &t[..cut];
-                            if !kept.is_empty() {
-                                reply.push_str(kept);
-                                emit(ChatEvent::Delta { text: kept.to_string() });
+                    Piece::Content(t) => {
+                        let (kept, flow) = match limiter.feed(&t) {
+                            Some(cut) => (&t[..cut], Flow::Stop),
+                            None => (t.as_str(), Flow::Continue),
+                        };
+                        if !kept.is_empty() {
+                            let mut out = String::new();
+                            if needs_gap && round_text.is_empty() && !kept.starts_with(char::is_whitespace) {
+                                out.push(' ');
                             }
-                            Flow::Stop
+                            out.push_str(kept);
+                            round_text.push_str(kept);
+                            reply.push_str(&out);
+                            emit(ChatEvent::Delta { text: out });
                         }
-                        None => {
-                            reply.push_str(&t);
-                            emit(ChatEvent::Delta { text: t });
-                            Flow::Continue
-                        }
-                    },
+                        flow
+                    }
+                    Piece::ToolCalls(c) => {
+                        calls.extend(c);
+                        Flow::Continue
+                    }
                 })
                 .await;
 
@@ -868,12 +942,33 @@ impl ChatService {
                     if let Some(usage) = end.usage {
                         self.learn_usage(&key, &req, usage);
                     }
+                    if !calls.is_empty() && req.tools.is_some() {
+                        // ── tool round: run the calls, send the results back, let the model continue ──
+                        round += 1;
+                        rounds.push(Message::tool_calls(round_text, calls.clone()));
+                        let ctx = ToolCtx { clock, compact };
+                        for (i, call) in calls.iter().enumerate() {
+                            let out = if i < tools::MAX_CALLS_PER_ROUND {
+                                self.run_tool(call, conf, &ctx, &cancel, emit, &mut outcome).await
+                            } else {
+                                ToolOutput::err("too many tool calls at once; make fewer")
+                            };
+                            remembered |= out.ok && call.function.name == tools::MEMORY;
+                            rounds.push(Message::tool_result(call, out.content));
+                        }
+                        if cancel.is_cancelled() {
+                            save(reply, true);
+                            emit(error_event(&cancelled()));
+                            return outcome;
+                        }
+                        continue;
+                    }
                     self.after_reply(mode, end.reason, &reply, clock.ts_ms);
                     save(reply, matches!(end.reason, EndReason::Incomplete | EndReason::Length));
-                    outcome.memory_now = self.memory_due_now(&text);
+                    outcome.memory_now = self.memory_due_now(&text, remembered);
                     emit(ChatEvent::Done { reason: end.reason, usage: end.usage });
                 }
-                Err(e) if e.kind == ErrorKind::TooLong && !retried && reply.is_empty() => {
+                Err(e) if e.kind == ErrorKind::TooLong && !retried && round_text.is_empty() => {
                     retried = true;
                     let ratio = self.calibration.too_long(&key);
                     eprintln!("[aura] chat: prompt too long for {model}; token ratio now {ratio:.2}");
@@ -882,6 +977,7 @@ impl ChatService {
                         emit(ChatEvent::HistoryTrimmed { dropped: n as u32 });
                         continue;
                     }
+                    save(reply, true);
                     emit(error_event(&e));
                 }
                 Err(e) => {
@@ -894,6 +990,49 @@ impl ChatService {
             }
             return outcome;
         }
+    }
+
+    /// One tool call: checks the permission (asking the user first if it says so), runs the tool, reports
+    /// it to the UI. The result's content is already cut for the model.
+    async fn run_tool(
+        &self,
+        call: &ToolCall,
+        conf: &ChatConfig,
+        ctx: &ToolCtx,
+        cancel: &CancellationToken,
+        emit: &(dyn Fn(ChatEvent) + Send + Sync),
+        outcome: &mut TurnOutcome,
+    ) -> ToolOutput {
+        let name = call.function.name.as_str();
+        let permission = match tools::permission(&conf.tools, name) {
+            // "همیشه" earlier in this turn
+            Permission::Confirm if outcome.always_allow.iter().any(|t| t == name) => Permission::Auto,
+            p => p,
+        };
+        let out = match permission {
+            Permission::Blocked if tools::spec(name).is_none() => ToolOutput::err(format!("there is no tool named `{name}`")),
+            Permission::Blocked => ToolOutput::err("the user has turned this tool off"),
+            Permission::Confirm => {
+                let call_id = self.next_id("t", ctx.clock.ts_ms);
+                let rx = self.tools.ask(&call_id);
+                emit(ChatEvent::ToolConfirm { call_id: call_id.clone(), tool: name.to_string(), args: call.function.arguments.clone() });
+                match self.tools.wait(&call_id, rx, cancel, tools::CONFIRM_TIMEOUT).await {
+                    Answer::No => ToolOutput::err("the user didn't allow it this time"),
+                    answer => {
+                        if answer == Answer::Always {
+                            outcome.always_allow.push(name.to_string());
+                        }
+                        self.tools.execute(call, ctx).await
+                    }
+                }
+            }
+            Permission::Auto => self.tools.execute(call, ctx).await,
+        };
+        if !out.ok {
+            eprintln!("[aura] tool {name}: {}", out.content);
+        }
+        emit(ChatEvent::ToolDone { tool: name.to_string(), ok: out.ok, info: out.info.clone() });
+        ToolOutput { content: tools::cap_result(&out.content, ctx.compact), ..out }
     }
 }
 
@@ -988,6 +1127,8 @@ mod tests {
         Fail(ErrorKind),
         /// Wait until cancelled after streaming these pieces.
         Hang(Vec<&'static str>),
+        /// Stream these pieces, then call tools.
+        Call(Vec<&'static str>, Vec<ToolCall>),
     }
 
     struct Fake {
@@ -997,6 +1138,7 @@ mod tests {
         requests: Mutex<Vec<ChatRequest>>,
         /// Reported at the end of every finished reply.
         usage: Usage,
+        capabilities: Vec<&'static str>,
     }
 
     impl Fake {
@@ -1007,7 +1149,13 @@ mod tests {
                 scripts: Mutex::new(scripts),
                 requests: Mutex::new(Vec::new()),
                 usage: Usage { prompt: 100, completion: 10, cached: None },
+                capabilities: vec!["completion"],
             }
+        }
+
+        /// A model with the `tools` capability.
+        fn with_tools(scripts: Vec<Script>) -> Self {
+            Self { capabilities: vec!["completion", "tools"], ..Self::new(scripts) }
         }
     }
 
@@ -1020,7 +1168,7 @@ mod tests {
             Ok(self.models.clone())
         }
         async fn model_caps(&self, _model: &str) -> Result<ModelCaps, AiError> {
-            Ok(ModelCaps { capabilities: vec!["completion".into()], context_length: self.context_length })
+            Ok(ModelCaps { capabilities: self.capabilities.iter().map(|c| c.to_string()).collect(), context_length: self.context_length })
         }
         async fn chat(
             &self,
@@ -1047,6 +1195,13 @@ mod tests {
                     cancel.cancelled().await;
                     Err(AiError::new(ErrorKind::Cancelled, "cancelled"))
                 }
+                Script::Call(pieces, calls) => {
+                    for p in pieces {
+                        on_piece(Piece::Content(p.into()));
+                    }
+                    on_piece(Piece::ToolCalls(calls));
+                    Ok(StreamEnd { reason: EndReason::Stop, usage: Some(self.usage) })
+                }
             }
         }
     }
@@ -1064,11 +1219,41 @@ mod tests {
         let sink = events.clone();
         let emit = move |e: ChatEvent| sink.lock().unwrap().push(e);
         let (id, token) = svc.begin();
-        let conf = ChatConfig { ai: cfg.clone(), persona: PersonaSettings::default() };
+        let conf = ChatConfig { ai: cfg.clone(), ..ChatConfig::default() };
         let out = svc.run_turn(fake, &conf, text, clock(), token, &emit).await;
         svc.finish(id);
         let ev = events.lock().unwrap().clone();
         (ev, out)
+    }
+
+    /// A turn with full settings; a confirm question is answered with `answer` right away.
+    async fn turn_conf(svc: &ChatService, fake: &Fake, conf: &ChatConfig, text: &str, answer: Option<Answer>) -> (Vec<ChatEvent>, TurnOutcome) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let emit = |e: ChatEvent| {
+            if let (ChatEvent::ToolConfirm { call_id, .. }, Some(a)) = (&e, answer) {
+                assert!(svc.toolbox().answer(call_id, a), "the question is open when the event arrives");
+            }
+            sink.lock().unwrap().push(e);
+        };
+        let (id, token) = svc.begin();
+        let out = svc.run_turn(fake, conf, text, clock(), token, &emit).await;
+        svc.finish(id);
+        let ev = events.lock().unwrap().clone();
+        (ev, out)
+    }
+
+    fn tool_conf(permissions: &[(&str, Permission)]) -> ChatConfig {
+        let tools = ToolSettings { permissions: permissions.iter().map(|(k, v)| (k.to_string(), *v)).collect() };
+        ChatConfig { ai: cfg(), tools, ..ChatConfig::default() }
+    }
+
+    fn with_db() -> ChatService {
+        ChatService::with_store(Arc::new(Store::open_in_memory().unwrap()))
+    }
+
+    fn tool_done(events: &[ChatEvent]) -> Vec<(String, bool)> {
+        events.iter().filter_map(|e| if let ChatEvent::ToolDone { tool, ok, .. } = e { Some((tool.clone(), *ok)) } else { None }).collect()
     }
 
     fn deltas(events: &[ChatEvent]) -> String {
@@ -1280,7 +1465,7 @@ mod tests {
     async fn real_prompt_sizes_calibrate_the_budget() {
         let svc = ChatService::new();
         let persona = PersonaSettings::default();
-        let before = svc.budget(&cfg(), &persona, clock().local);
+        let before = svc.budget(&cfg(), &persona, &ToolSettings::default(), clock().local);
         assert_eq!((before.ratio, before.history, before.last_prompt), (1.0, 0, None));
         assert_eq!((before.num_ctx, before.safety, before.reply), (8192, 820, 200));
         assert_eq!(before.room, 8192 - 820 - before.persona - 200);
@@ -1289,23 +1474,157 @@ mod tests {
         let mut fake = Fake::new(vec![Script::Reply(vec!["[[emo:smile]] Hi."], EndReason::Stop)]);
         fake.usage = Usage { prompt: 6000, completion: 5, cached: Some(0) };
         turn(&svc, &fake, &cfg(), "hello").await;
-        let after = svc.budget(&cfg(), &persona, clock().local);
+        let after = svc.budget(&cfg(), &persona, &ToolSettings::default(), clock().local);
         assert!(after.ratio > 1.5, "the estimate was low: {}", after.ratio);
         assert!(after.persona > before.persona && after.history > 0);
         assert_eq!((after.last_prompt, after.last_cached), (Some(6000), Some(0)));
         // another model has its own (unknown) ratio
         let other = AiSettings { model: "qwen3:4b".into(), ..cfg() };
-        assert_eq!(svc.budget(&other, &persona, clock().local).ratio, 1.0);
+        assert_eq!(svc.budget(&other, &persona, &ToolSettings::default(), clock().local).ratio, 1.0);
     }
 
     #[tokio::test]
     async fn user_notes_cost_budget() {
         let svc = ChatService::new();
-        let plain = svc.budget(&cfg(), &PersonaSettings::default(), clock().local);
+        let plain = svc.budget(&cfg(), &PersonaSettings::default(), &ToolSettings::default(), clock().local);
         let notes = PersonaSettings { user_name: "Sara".into(), notes: "Always answer in English. ".repeat(20) };
-        let with_notes = svc.budget(&cfg(), &notes, clock().local);
+        let with_notes = svc.budget(&cfg(), &notes, &ToolSettings::default(), clock().local);
         assert!(with_notes.persona > plain.persona + 100);
         assert!(with_notes.room < plain.room);
+    }
+
+    // ── tools ──
+
+    #[tokio::test]
+    async fn a_tool_runs_and_the_model_continues_in_the_same_turn() {
+        let svc = with_db();
+        let call = ToolCall::new("reminder", serde_json::json!({"action": "add", "text": "چای رو بردارم", "in_minutes": 20}));
+        let fake = Fake::with_tools(vec![Script::Call(vec![], vec![call]), Script::Reply(vec!["[[emo:smile]] ", "باشه، ۱۴:۲۵ یادت میندازم."], EndReason::Stop)]);
+        let (ev, out) = turn_conf(&svc, &fake, &tool_conf(&[]), "۲۰ دقیقه دیگه یادم بنداز چای رو بردارم", None).await;
+        assert_eq!(out.always_allow, Vec::<String>::new());
+        assert_eq!(tool_done(&ev), [("reminder".to_string(), true)]);
+        assert_eq!(deltas(&ev), "[[emo:smile]] باشه، ۱۴:۲۵ یادت میندازم.");
+        assert!(matches!(ev.last(), Some(ChatEvent::Done { reason: EndReason::Stop, .. })));
+
+        let reqs = fake.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let offered = reqs[0].tools.as_ref().and_then(|t| t.as_array()).map(Vec::len);
+        assert_eq!(offered, Some(tools::SPECS.len()), "standard context: every tool");
+        assert!(reqs[0].messages[0].content.contains("Tools: use one only when"));
+        // round 2 = round 1 + the call + its result, after the user's message
+        let m = &reqs[1].messages;
+        assert_eq!(m.len(), reqs[0].messages.len() + 2);
+        assert_eq!(m[m.len() - 2].role, Role::Assistant);
+        assert_eq!(m[m.len() - 2].tool_calls[0].function.name, "reminder");
+        let result = m.last().unwrap();
+        assert_eq!((result.role, result.tool_name.as_deref()), (Role::Tool, Some("reminder")));
+        assert!(result.content.contains("\"ok\":true") && result.content.contains("14:25"), "{}", result.content);
+
+        let pending = svc.store().unwrap().pending_reminders(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].due_at, clock().ts_ms + 20 * 60_000);
+        // only the visible conversation is stored
+        let h = svc.history();
+        assert_eq!(h.iter().map(|e| e.role).collect::<Vec<_>>(), [Role::User, Role::Assistant]);
+        assert_eq!(h[1].text, "[[emo:smile]] باشه، ۱۴:۲۵ یادت میندازم.");
+    }
+
+    #[tokio::test]
+    async fn text_before_a_tool_call_is_kept_and_continued() {
+        let svc = with_db();
+        let call = ToolCall::new("reminder", serde_json::json!({"action": "list"}));
+        let fake = Fake::with_tools(vec![Script::Call(vec!["[[emo:thinking]] Let me look."], vec![call]), Script::Reply(vec!["Nothing pending."], EndReason::Stop)]);
+        let (ev, _) = turn_conf(&svc, &fake, &tool_conf(&[]), "what reminders do I have?", None).await;
+        assert_eq!(deltas(&ev), "[[emo:thinking]] Let me look. Nothing pending.");
+        assert_eq!(svc.history()[1].text, "[[emo:thinking]] Let me look. Nothing pending.");
+        assert_eq!(fake.requests.lock().unwrap()[1].messages.iter().rev().nth(1).unwrap().content, "[[emo:thinking]] Let me look.");
+    }
+
+    #[tokio::test]
+    async fn no_tools_without_the_capability_and_only_routed_ones_in_compact_mode() {
+        let svc = ChatService::new();
+        let fake = Fake::new(vec![Script::Reply(vec!["Hm."], EndReason::Stop)]);
+        turn_conf(&svc, &fake, &tool_conf(&[]), "remind me in 5 minutes", None).await;
+        let req = &fake.requests.lock().unwrap()[0];
+        assert!(req.tools.is_none(), "the model can't call tools");
+        assert!(!req.messages[0].content.contains("Tools:"));
+
+        let svc = ChatService::new(); // caps are cached per service
+        let mut fake = Fake::with_tools(vec![Script::Reply(vec!["Hi."], EndReason::Stop), Script::Reply(vec!["Ok."], EndReason::Stop)]);
+        fake.context_length = Some(4096);
+        turn_conf(&svc, &fake, &tool_conf(&[]), "سلام خوبی؟", None).await;
+        turn_conf(&svc, &fake, &tool_conf(&[]), "remind me in 5 minutes to stretch", None).await;
+        let reqs = fake.requests.lock().unwrap();
+        assert!(reqs[0].tools.is_none() && !reqs[0].messages[0].content.contains("Tools:"), "small talk: no tools");
+        let names: Vec<_> = reqs[1].tools.as_ref().unwrap().as_array().unwrap().iter().map(|t| t["function"]["name"].clone()).collect();
+        assert_eq!(names, ["reminder"]);
+        assert!(reqs[1].messages[0].content.contains("Tools:"));
+    }
+
+    #[tokio::test]
+    async fn blocked_tools_are_not_offered_and_never_run() {
+        let svc = with_db();
+        let call = ToolCall::new("memory", serde_json::json!({"action": "remember", "fact": "The user likes tea."}));
+        let fake = Fake::with_tools(vec![Script::Call(vec![], vec![call]), Script::Reply(vec!["Ok."], EndReason::Stop)]);
+        let (ev, _) = turn_conf(&svc, &fake, &tool_conf(&[("memory", Permission::Blocked)]), "remember I like tea", None).await;
+        let reqs = fake.requests.lock().unwrap();
+        assert_eq!(reqs[0].tools.as_ref().unwrap().as_array().unwrap().len(), tools::SPECS.len() - 1);
+        assert!(reqs[1].messages.last().unwrap().content.contains("turned this tool off"));
+        assert_eq!(tool_done(&ev), [("memory".to_string(), false)]);
+        assert!(svc.store().unwrap().facts().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirm_asks_first_and_always_is_reported() {
+        let svc = with_db();
+        let remember = |fact: &str| ToolCall::new("memory", serde_json::json!({"action": "remember", "fact": fact}));
+        let fake = Fake::with_tools(vec![
+            Script::Call(vec![], vec![remember("The user likes green tea.")]),
+            Script::Reply(vec!["Noted."], EndReason::Stop),
+            Script::Call(vec![], vec![remember("The user hates mornings.")]),
+            Script::Reply(vec!["Fine, I won't."], EndReason::Stop),
+        ]);
+        let conf = tool_conf(&[("memory", Permission::Confirm)]);
+        let (ev, out) = turn_conf(&svc, &fake, &conf, "یادت باشه چای سبز دوست دارم", Some(Answer::Always)).await;
+        assert!(ev.iter().any(|e| matches!(e, ChatEvent::ToolConfirm { tool, args, .. } if tool == "memory" && args["fact"] == "The user likes green tea.")));
+        assert_eq!(out.always_allow, ["memory"]);
+        assert!(!out.memory_now, "the tool already remembered it: no extra pass");
+        assert_eq!(svc.store().unwrap().facts().unwrap().len(), 1);
+
+        let (ev, out) = turn_conf(&svc, &fake, &conf, "remember I hate mornings", Some(Answer::No)).await;
+        assert!(out.always_allow.is_empty());
+        assert_eq!(tool_done(&ev), [("memory".to_string(), false)]);
+        assert!(fake.requests.lock().unwrap()[3].messages.last().unwrap().content.contains("didn't allow"));
+        assert_eq!(svc.store().unwrap().facts().unwrap().len(), 1, "refused: nothing stored");
+        assert!(out.memory_now, "nothing was remembered: the pass still looks at it");
+    }
+
+    #[tokio::test]
+    async fn the_tool_loop_stops_after_max_rounds() {
+        let svc = ChatService::new();
+        let mut scripts: Vec<Script> = (0..tools::MAX_ROUNDS).map(|_| Script::Call(vec![], vec![ToolCall::new("dance", serde_json::json!({}))])).collect();
+        scripts.push(Script::Reply(vec!["I can't dance."], EndReason::Stop));
+        let fake = Fake::with_tools(scripts);
+        let (ev, _) = turn_conf(&svc, &fake, &tool_conf(&[]), "dance for me", None).await;
+        let reqs = fake.requests.lock().unwrap();
+        assert_eq!(reqs.len(), tools::MAX_ROUNDS + 1);
+        assert!(reqs[tools::MAX_ROUNDS - 1].tools.is_some());
+        assert!(reqs[tools::MAX_ROUNDS].tools.is_none(), "the last request must be answered in words");
+        assert!(reqs[1].messages.last().unwrap().content.contains("no tool named"));
+        assert_eq!(tool_done(&ev).len(), tools::MAX_ROUNDS);
+        assert_eq!(deltas(&ev), "I can't dance.");
+    }
+
+    #[tokio::test]
+    async fn a_reminder_notice_joins_the_conversation_between_turns() {
+        let svc = with_db();
+        assert!(svc.add_notice("⏰ چای رو بردارم", clock().ts_ms));
+        let fake = Fake::new(vec![Script::Reply(vec!["Done."], EndReason::Stop)]);
+        turn(&svc, &fake, &cfg(), "برداشتم").await;
+        let h = svc.history();
+        assert_eq!(h.iter().map(|e| (e.role, e.text.as_str())).collect::<Vec<_>>()[..2], [(Role::Assistant, "⏰ چای رو بردارم"), (Role::User, "برداشتم")]);
+        let _turn = svc.lock_turns().await;
+        assert!(!svc.add_notice("later", clock().ts_ms), "not while a turn (or the memory pass) runs");
     }
 
     #[tokio::test]

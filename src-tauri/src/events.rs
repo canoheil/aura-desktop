@@ -24,6 +24,23 @@ pub const EVENT_MEMORY_LEARNED: &str = "aura://memory-learned";
 pub const EVENT_MEMORY_CHANGED: &str = "aura://memory-changed";
 /// Switch the open settings window to a tab (e.g. "memory" from the hint). Payload: the tab id.
 pub const EVENT_SETTINGS_TAB: &str = "aura://settings-tab";
+/// A reminder is due (phase 5): Aura (shown first if hidden) waves, says it in the bubble, a "ding" plays.
+/// Payload: `ReminderDue`. Main window only.
+pub const EVENT_REMINDER: &str = "aura://reminder";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderDue {
+    pub id: i64,
+    /// What to remind, as the model wrote it.
+    pub text: String,
+    /// The bubble's line ("⏰ یادت نره: …"), also stored in the conversation.
+    pub message: String,
+    /// Unix ms.
+    pub due_at: i64,
+    /// Fired well after its time (the app wasn't running).
+    pub late: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MemoryLearned {

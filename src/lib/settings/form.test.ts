@@ -15,7 +15,7 @@ const ai = (over: Partial<AiSettings> = {}): AiSettings => ({
   ...over,
 });
 
-const stored = (a: AiSettings, persona: PersonaSettings = { userName: '', notes: '' }): Settings => ({ version: 1, scale: 1, alwaysOnTop: true, position: null, ai: a, persona, firstRunDone: true });
+const stored = (a: AiSettings, persona: PersonaSettings = { userName: '', notes: '' }): Settings => ({ version: 1, scale: 1, alwaysOnTop: true, position: null, ai: a, persona, tools: { permissions: {} }, firstRunDone: true });
 
 describe('AiForm', () => {
   it('tracks unsaved edits and reverts them', () => {

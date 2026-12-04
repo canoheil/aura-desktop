@@ -10,15 +10,20 @@
 //!   some messages left the window without being summarized yet ("pending summary").
 //! - `facts_upto`: messages up to here were read for facts.
 //!
+//! Reminders (phase 5, the `reminder` tool) live here too: one database for everything Aura keeps. They are
+//! not part of the memory and survive "پاک کردن همه‌چیز".
+//!
 //! All calls are short and synchronous (one small local database); a `Mutex` makes the store `Sync`.
 
 use super::facts::{Category, Fact, FactSource};
 use crate::ai::types::Role;
 use crate::chat::HistoryEntry;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
 use std::{fs, path::Path, sync::Mutex};
 
-const SCHEMA_VERSION: i64 = 1;
+/// 2: reminders (phase 5).
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -42,6 +47,15 @@ CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reminders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  text TEXT NOT NULL,
+  due_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  fired_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS reminders_pending ON reminders (status, due_at);
 ";
 
 const K_WINDOW_AFTER: &str = "window_after";
@@ -62,6 +76,16 @@ pub struct Markers {
     pub facts_upto: i64,
 }
 
+/// A reminder set with the `reminder` tool. Times are unix ms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reminder {
+    pub id: i64,
+    pub text: String,
+    pub due_at: i64,
+    pub created_at: i64,
+}
+
 /// A stored message with its database id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredMessage {
@@ -78,6 +102,7 @@ fn role_str(role: Role) -> &'static str {
         Role::User => "user",
         Role::Assistant => "assistant",
         Role::System => "system",
+        Role::Tool => "tool",
     }
 }
 
@@ -96,6 +121,10 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> DbResult<StoredMessage> {
         id: row.get(0)?,
         entry: HistoryEntry { id: row.get(1)?, role: role_from(&role), text: row.get(3)?, ts: row.get(5)?, partial: partial != 0 },
     })
+}
+
+fn row_to_reminder(row: &rusqlite::Row<'_>) -> DbResult<Reminder> {
+    Ok(Reminder { id: row.get(0)?, text: row.get(1)?, due_at: row.get(2)?, created_at: row.get(3)? })
 }
 
 fn row_to_fact(row: &rusqlite::Row<'_>) -> DbResult<Fact> {
@@ -380,6 +409,63 @@ impl Store {
     }
 }
 
+// ── reminders ──
+
+impl Store {
+    pub fn add_reminder(&self, text: &str, due_at: i64, now: i64) -> DbResult<Reminder> {
+        self.with(|c| {
+            c.execute("INSERT INTO reminders (text, due_at, created_at) VALUES (?1, ?2, ?3)", params![text, due_at, now])?;
+            Ok(Reminder { id: c.last_insert_rowid(), text: text.to_string(), due_at, created_at: now })
+        })
+    }
+
+    /// Pending reminders, soonest first.
+    pub fn pending_reminders(&self, limit: usize) -> DbResult<Vec<Reminder>> {
+        self.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, text, due_at, created_at FROM reminders WHERE status = 'pending' ORDER BY due_at ASC, id ASC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit as i64], row_to_reminder)?;
+            rows.collect()
+        })
+    }
+
+    /// When the next pending reminder is due.
+    pub fn next_reminder_due(&self) -> DbResult<Option<i64>> {
+        self.with(|c| c.query_row("SELECT MIN(due_at) FROM reminders WHERE status = 'pending'", [], |r| r.get::<_, Option<i64>>(0)))
+    }
+
+    /// The pending reminders due by `now`, marked as fired in the same transaction (so each fires once).
+    pub fn take_due_reminders(&self, now: i64) -> DbResult<Vec<Reminder>> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let due: Vec<Reminder> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, text, due_at, created_at FROM reminders WHERE status = 'pending' AND due_at <= ?1 ORDER BY due_at ASC, id ASC",
+                )?;
+                let rows = stmt.query_map([now], row_to_reminder)?;
+                rows.collect::<DbResult<Vec<_>>>()?
+            };
+            tx.execute("UPDATE reminders SET status = 'fired', fired_at = ?1 WHERE status = 'pending' AND due_at <= ?1", [now])?;
+            tx.commit()?;
+            Ok(due)
+        })
+    }
+
+    /// Cancels a pending reminder; `None` if there is no pending reminder with this id.
+    pub fn cancel_reminder(&self, id: i64) -> DbResult<Option<Reminder>> {
+        self.with(|c| {
+            let found = c
+                .query_row("SELECT id, text, due_at, created_at FROM reminders WHERE id = ?1 AND status = 'pending'", [id], row_to_reminder)
+                .optional()?;
+            if found.is_some() {
+                c.execute("UPDATE reminders SET status = 'cancelled' WHERE id = ?1", [id])?;
+            }
+            Ok(found)
+        })
+    }
+}
+
 /// A new or changed fact proposed by a memory pass (already cleaned, see `facts::merge`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactDraft {
@@ -489,6 +575,28 @@ mod tests {
         assert_eq!((got.text.as_str(), got.importance, got.updated_at, got.source), ("Likes green tea.", 3, 2, FactSource::User));
         assert!(s.delete_fact(f.id).unwrap());
         assert!(!s.delete_fact(f.id).unwrap());
+    }
+
+    #[test]
+    fn reminders_fire_once_in_order_and_can_be_cancelled() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.next_reminder_due().unwrap(), None);
+        let tea = s.add_reminder("چای", 2_000, 1).unwrap();
+        let call = s.add_reminder("Call mom", 1_000, 1).unwrap();
+        let later = s.add_reminder("Later", 9_000, 1).unwrap();
+        assert_eq!(s.pending_reminders(10).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [call.id, tea.id, later.id]);
+        assert_eq!(s.next_reminder_due().unwrap(), Some(1_000));
+        assert_eq!(s.cancel_reminder(later.id).unwrap().map(|r| r.text), Some("Later".to_string()));
+        assert_eq!(s.cancel_reminder(later.id).unwrap(), None, "only pending ones");
+        let due = s.take_due_reminders(2_500).unwrap();
+        assert_eq!(due.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Call mom", "چای"]);
+        assert!(s.take_due_reminders(2_500).unwrap().is_empty(), "fired once");
+        assert_eq!(s.next_reminder_due().unwrap(), None);
+        assert_eq!(s.cancel_reminder(tea.id).unwrap(), None, "already fired");
+        // reminders are not memory
+        s.add_reminder("x", 5_000, 1).unwrap();
+        s.clear_all().unwrap();
+        assert_eq!(s.pending_reminders(10).unwrap().len(), 1);
     }
 
     #[test]
