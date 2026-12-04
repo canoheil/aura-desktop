@@ -1,10 +1,17 @@
-//! Chat service: one conversation, in memory (SQLite comes in phase 4).
+//! Chat service: one conversation. With a memory store (phase 4) every message is also written to SQLite
+//! and the conversation continues after a restart; the newest `MAX_ENTRIES` are kept in memory for the
+//! history panel and the prompt.
 //!
 //! A turn: store the user message → resolve the model (auto-pick on first use) → read its caps (context
 //! length) → build system prompt + as much history as fits the budget + the new message with its turn line
 //! (time, mood, maybe "be brief") → stream the reply through the soft-stop limiter → store it, learn the
 //! token ratio from Ollama's real prompt count, update the mood. A prompt that still doesn't fit (Ollama
 //! refuses because we send `truncate: false`) drops the oldest 40% of the window and retries once.
+//!
+//! Memory (src/memory): the system prompt carries the `memory` block (facts + summary). Messages that leave
+//! the window are marked in the store ("window_after"); the memory pass folds them into the summary. When
+//! the window passes 70% of its budget, `compaction_target` tells the pass which oldest 40% to fold early,
+//! so the hard 40% drop rarely happens.
 //!
 //! Budgets (docs/ARCHITECTURE.md, "بودجه Context"): `num_ctx` minus 10% safety margin minus the reply share
 //! minus the system prompt is the *room* for history + the new message. A message bigger than half the
@@ -19,6 +26,7 @@ use crate::ai::{
     types::*,
     ChatProvider,
 };
+use crate::memory::{self, store::Store};
 use crate::persona::{self, Mood, MoodTracker, ReplyMode};
 use crate::settings::{AiSettings, PersonaSettings, ReplyLimits};
 use crate::tokens::{estimate_tokens, message_tokens, messages_tokens, scaled, Calibrator};
@@ -28,8 +36,8 @@ use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex,
     },
 };
 use tokio_util::sync::CancellationToken;
@@ -50,6 +58,10 @@ const OLD_REPLY_TOKENS_COMPACT: usize = 120;
 const OLD_REPLY_TOKENS_STANDARD: usize = 300;
 /// Never ask for less context than this (if the model allows it).
 const MIN_CTX: u32 = 2048;
+/// History fill (share of its budget) from which the memory pass compacts the oldest 40% after a reply.
+const COMPACT_AT: f32 = 0.7;
+/// Compaction only once the window has at least this many entries.
+const COMPACT_MIN_ENTRIES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +94,9 @@ pub struct Clock {
 pub struct TurnOutcome {
     /// The model was picked automatically and should be saved to the settings.
     pub resolved_model: Option<String>,
+    /// Run the memory pass right after this reply (compaction due, messages left the window unsummarized,
+    /// or the user asked Aura to remember something), not only after the idle delay.
+    pub memory_now: bool,
 }
 
 /// The history panel's view: every entry, and where the part still sent to the model begins.
@@ -109,8 +124,9 @@ pub struct Budget {
     pub reply: u32,
     /// System prompt (core + extended + the user's notes).
     pub persona: u32,
-    /// Phase 4 / phase 5; always 0 for now.
+    /// The `memory` block (facts + summary).
     pub memory: u32,
+    /// Phase 5; always 0 for now.
     pub tools: u32,
     /// The part of the conversation that would be sent now.
     pub history: u32,
@@ -135,6 +151,10 @@ struct LastUsage {
 #[derive(Default)]
 struct Inner {
     entries: Vec<HistoryEntry>,
+    /// Database id of each entry (0 = not stored: no store, or the write failed).
+    ids: Vec<i64>,
+    /// History budget (raw tokens) and compact flag of the last turn, for `compaction_target`.
+    history_budget: Option<(usize, bool)>,
     /// Entries before this index are no longer sent to the model (still shown in the history panel).
     window_start: usize,
     /// Bumped by `clear()`, so a turn that was running during a clear doesn't write into the new history.
@@ -155,6 +175,10 @@ pub struct ChatService {
     calibration: Calibrator,
     last_usage: Mutex<Option<LastUsage>>,
     seq: AtomicU64,
+    /// SQLite memory (None in tests and when the database can't be opened at all).
+    store: Option<Arc<Store>>,
+    /// Unreadable memory-pass answers in a row (see `memory::run_pass`).
+    pub(crate) pass_failures: AtomicU32,
 }
 
 /// Prompt budget for one request: `room` = what's left for history + the new message.
@@ -270,6 +294,15 @@ pub fn shorten_reply(text: &str, max_tokens: usize) -> String {
     format!("{} …", out.trim_end())
 }
 
+/// The store marker for the current window: everything up to this id is no longer sent word for word.
+fn window_marker(i: &Inner) -> Option<i64> {
+    match i.ids.get(i.window_start) {
+        Some(&id) if id > 0 => Some(id - 1),
+        Some(_) => None,
+        None => i.ids.last().copied().filter(|&id| id > 0),
+    }
+}
+
 fn to_model_message(e: &HistoryEntry, compact: bool) -> Message {
     match e.role {
         Role::Assistant => {
@@ -324,6 +357,106 @@ impl ChatService {
         Self::default()
     }
 
+    /// With SQLite memory: loads the newest messages, so the conversation continues where it stopped (the
+    /// window starts after the store's marker; a reply from the last minutes still sets the mood).
+    pub fn with_store(store: Arc<Store>) -> Self {
+        let loaded = store.recent_messages(MAX_ENTRIES).unwrap_or_else(|e| {
+            eprintln!("[aura] memory: cannot load the conversation: {e}");
+            Vec::new()
+        });
+        let window_after = store.markers().map(|m| m.window_after).unwrap_or(0);
+        let svc = Self { store: Some(store), ..Self::default() };
+        if let Ok(mut i) = svc.inner.lock() {
+            i.window_start = loaded.iter().position(|m| m.id > window_after).unwrap_or(loaded.len());
+            if let Some(last) = loaded.iter().rev().find(|m| m.entry.role == Role::Assistant) {
+                i.mood.observe_reply(&last.entry.text, last.entry.ts);
+            }
+            for m in loaded {
+                i.ids.push(m.id);
+                i.entries.push(m.entry);
+            }
+        }
+        svc
+    }
+
+    pub(crate) fn store(&self) -> Option<&Arc<Store>> {
+        self.store.as_ref()
+    }
+
+    /// Waits until no turn is running and keeps others out (the memory pass).
+    pub(crate) async fn lock_turns(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn_lock.lock().await
+    }
+
+    pub(crate) fn token_ratio(&self, key: &str) -> f32 {
+        self.calibration.ratio(key)
+    }
+
+    /// Writes the window start to the store (only ever moves forward there).
+    fn persist_window(&self, i: &Inner) {
+        if let (Some(store), Some(marker)) = (&self.store, window_marker(i)) {
+            if let Err(e) = store.set_window_after(marker) {
+                eprintln!("[aura] memory: cannot save the window: {e}");
+            }
+        }
+    }
+
+    /// After a memory pass moved the store's window marker (compaction): move the window here too.
+    pub(crate) fn sync_window_from_store(&self) {
+        let Some(store) = &self.store else { return };
+        let Ok(markers) = store.markers() else { return };
+        if let Ok(mut i) = self.inner.lock() {
+            let pos = i.ids.iter().position(|&id| id > markers.window_after).unwrap_or(i.ids.len());
+            if pos > i.window_start {
+                i.window_start = pos;
+            }
+        }
+    }
+
+    /// When the window is at least 70% of the last turn's history budget: the id up to which the memory
+    /// pass should fold messages into the summary (the oldest 40%, never splitting a question from its
+    /// answer, always keeping the last exchange).
+    pub(crate) fn compaction_target(&self) -> Option<i64> {
+        let i = self.inner.lock().ok()?;
+        let (budget, compact) = i.history_budget?;
+        let start = i.window_start.min(i.entries.len());
+        let window = &i.entries[start..];
+        if window.len() < COMPACT_MIN_ENTRIES || budget == 0 {
+            return None;
+        }
+        let tokens: usize = window.iter().map(|e| message_tokens(&to_model_message(e, compact))).sum();
+        if (tokens as f32) < budget as f32 * COMPACT_AT {
+            return None;
+        }
+        let mut cut = start + (window.len() * 2).div_ceil(5).max(1);
+        while cut < i.entries.len() && i.entries[cut].role == Role::Assistant {
+            cut += 1;
+        }
+        let cut = cut.min(i.entries.len().saturating_sub(2));
+        if cut <= start {
+            return None;
+        }
+        i.ids.get(cut - 1).copied().filter(|&id| id > 0)
+    }
+
+    /// The `memory` block for the system prompt (None without a store or with nothing remembered yet).
+    fn memory_block(&self, persona_cfg: &PersonaSettings, compact: bool) -> Option<String> {
+        let store = self.store.as_ref()?;
+        let facts = store.facts().unwrap_or_else(|e| {
+            eprintln!("[aura] memory: cannot read facts: {e}");
+            Vec::new()
+        });
+        let summary = store.summary().unwrap_or_default();
+        memory::prompt_block(persona_cfg, &facts, &summary, compact)
+    }
+
+    /// After a reply: should the memory pass run right away?
+    fn memory_due_now(&self, text: &str) -> bool {
+        let Some(store) = &self.store else { return false };
+        let pending = store.markers().is_ok_and(|m| m.window_after > m.summary_upto);
+        pending || memory::asks_to_remember(text) || self.compaction_target().is_some()
+    }
+
     #[cfg(test)]
     pub fn history(&self) -> Vec<HistoryEntry> {
         self.inner.lock().map(|i| i.entries.clone()).unwrap_or_default()
@@ -336,10 +469,18 @@ impl ChatService {
             .unwrap_or(HistoryView { entries: Vec::new(), window_start: 0 })
     }
 
+    /// Deletes the conversation (memory store included; facts stay).
     pub fn clear(&self) {
         self.cancel();
         if let Ok(mut i) = self.inner.lock() {
+            if let Some(store) = &self.store {
+                if let Err(e) = store.clear_conversation() {
+                    eprintln!("[aura] memory: cannot delete the conversation: {e}");
+                }
+            }
             i.entries.clear();
+            i.ids.clear();
+            i.history_budget = None;
             i.window_start = 0;
             i.generation += 1;
             i.recent_soft_stops.clear();
@@ -347,15 +488,18 @@ impl ChatService {
         }
     }
 
-    /// "شروع تازه": nothing so far is sent to the model any more (the history panel keeps showing it).
-    /// Phase 4 will summarize it into memory first. Cancels a running reply.
-    pub fn fresh_start(&self) {
+    /// "شروع تازه": nothing so far is sent to the model any more (the history panel keeps showing it); the
+    /// memory pass then folds it into the summary. Cancels a running reply. Returns true if the window had
+    /// anything in it.
+    pub fn fresh_start(&self) -> bool {
         self.cancel();
-        if let Ok(mut i) = self.inner.lock() {
-            i.window_start = i.entries.len();
-            i.generation += 1;
-            i.recent_soft_stops.clear();
-        }
+        let Ok(mut i) = self.inner.lock() else { return false };
+        let had = i.window_start < i.entries.len();
+        i.window_start = i.entries.len();
+        i.generation += 1;
+        i.recent_soft_stops.clear();
+        self.persist_window(&i);
+        had
     }
 
     /// Aura's mood right now (see `persona::MoodTracker`).
@@ -384,6 +528,12 @@ impl ChatService {
         if let Ok(mut i) = self.inner.lock() {
             if i.generation == generation && i.entries.last().is_some_and(|e| e.id == id) {
                 i.entries.pop();
+                i.ids.pop();
+                if let Some(store) = &self.store {
+                    if let Err(e) = store.delete_message(id) {
+                        eprintln!("[aura] memory: cannot delete a refused message: {e}");
+                    }
+                }
                 let len = i.entries.len();
                 i.window_start = i.window_start.min(len);
             }
@@ -423,9 +573,11 @@ impl ChatService {
         let num_ctx = effective_num_ctx(cfg.num_ctx, caps.as_ref().and_then(|c| c.context_length));
         let compact = num_ctx < persona::STANDARD_CTX;
         let ratio = self.calibration.ratio(&key);
-        let system = Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx));
+        let memory_text = self.memory_block(persona_cfg, compact);
+        let base = message_tokens(&Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx, None)));
+        let system = message_tokens(&Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx, memory_text.as_deref())));
         let reply = cfg.reply.chat.num_predict;
-        let r = room_for(num_ctx, message_tokens(&system), reply, ratio);
+        let r = room_for(num_ctx, system, reply, ratio);
         let turn_overhead = scaled(message_tokens(&Message::new(Role::User, format!("{}\n", persona::turn_line(local, Mood::Neutral, false)))), ratio);
         let history = self
             .inner
@@ -444,8 +596,9 @@ impl ChatService {
             ratio,
             safety: n(r.safety),
             reply,
-            persona: n(r.persona),
-            memory: 0,
+            persona: n(scaled(base, ratio)),
+            // r.persona = the whole system message (memory included), scaled
+            memory: n(r.persona.saturating_sub(scaled(base, ratio))),
             tools: 0,
             history: n(scaled(history, ratio)),
             room: n(r.room),
@@ -476,12 +629,14 @@ impl ChatService {
         }
     }
 
-    pub fn finish(&self, turn_id: u64) {
-        if let Ok(mut cur) = self.current.lock() {
-            if cur.as_ref().is_some_and(|(id, _)| *id == turn_id) {
-                *cur = None;
-            }
+    /// Clears the running turn if it is still `turn_id`. Returns false when a newer turn replaced it.
+    pub fn finish(&self, turn_id: u64) -> bool {
+        let Ok(mut cur) = self.current.lock() else { return false };
+        if cur.as_ref().is_some_and(|(id, _)| *id == turn_id) {
+            *cur = None;
+            return true;
         }
+        false
     }
 
     fn next_id(&self, prefix: &str, ts_ms: i64) -> String {
@@ -494,11 +649,24 @@ impl ChatService {
         if i.generation != generation {
             return false;
         }
+        let id = match &self.store {
+            Some(store) => store.insert_message(&entry).unwrap_or_else(|e| {
+                eprintln!("[aura] memory: cannot save a message: {e}");
+                0
+            }),
+            None => 0,
+        };
         i.entries.push(entry);
+        i.ids.push(id);
         if i.entries.len() > MAX_ENTRIES {
             let excess = i.entries.len() - MAX_ENTRIES;
+            let window_affected = i.window_start < excess;
             i.entries.drain(..excess);
+            i.ids.drain(..excess);
             i.window_start = i.window_start.saturating_sub(excess);
+            if window_affected {
+                self.persist_window(&i);
+            }
         }
         true
     }
@@ -511,6 +679,10 @@ impl ChatService {
         let (start, msgs) = fit_window(&i.entries[..prior], i.window_start, budget, compact);
         let dropped = start.saturating_sub(i.window_start);
         i.window_start = start;
+        if dropped > 0 {
+            // The hard threshold: these left the window without a summary ("pending summary").
+            self.persist_window(&i);
+        }
         (msgs, dropped)
     }
 
@@ -524,6 +696,7 @@ impl ChatService {
         }
         let n = (len * 2).div_ceil(5).max(1);
         i.window_start += n;
+        self.persist_window(&i);
         n
     }
 
@@ -567,7 +740,7 @@ impl ChatService {
         let _turn = self.turn_lock.lock().await;
         let mut outcome = TurnOutcome::default();
         let text: String = text.trim().chars().take(MAX_INPUT_CHARS).collect();
-        let generation = self.inner.lock().map(|i| i.generation).unwrap_or(0);
+        let (generation, prev_ts) = self.inner.lock().map(|i| (i.generation, i.entries.last().map(|e| e.ts))).unwrap_or((0, None));
         let user_id = self.next_id("u", clock.ts_ms);
         let user = HistoryEntry { id: user_id.clone(), role: Role::User, text: text.clone(), ts: clock.ts_ms, partial: false };
         self.push(user, generation);
@@ -614,8 +787,14 @@ impl ChatService {
         // ── prompt ──
         let mood = self.mood(clock.local, clock.ts_ms);
         let brief = mode == ReplyMode::Chat && self.wants_brief();
-        let system = Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx));
-        let turn = Message::new(Role::User, format!("{}\n{}", persona::turn_line(clock.local, mood, brief), text));
+        let memory_text = self.memory_block(persona_cfg, compact);
+        let system = Message::new(Role::System, persona::system_prompt(persona_cfg, num_ctx, memory_text.as_deref()));
+        let mut line = persona::turn_line(clock.local, mood, brief);
+        // Back after a long break (e.g. the next day): Aura knows the last messages are old.
+        if let Some(gap) = prev_ts.and_then(|t| persona::gap_note(clock.ts_ms - t)) {
+            line = format!("{line} {gap}");
+        }
+        let turn = Message::new(Role::User, format!("{line}\n{text}"));
         let room = room_for(num_ctx, message_tokens(&system), limits.num_predict, ratio).room;
         let turn_cost = scaled(message_tokens(&turn), ratio);
         if turn_cost > room / 2 {
@@ -626,6 +805,9 @@ impl ChatService {
         }
         // fit_window counts raw estimates
         let budget = ((room - turn_cost) as f32 / ratio) as usize;
+        if let Ok(mut i) = self.inner.lock() {
+            i.history_budget = Some((budget, compact));
+        }
 
         let message_id = self.next_id("a", clock.ts_ms);
         emit(ChatEvent::Start { message_id: message_id.clone(), model: model.clone() });
@@ -640,7 +822,7 @@ impl ChatService {
             messages.push(system.clone());
             messages.extend(history);
             messages.push(turn.clone());
-            let req = ChatRequest { model: model.clone(), messages, options: options.clone() };
+            let req = ChatRequest { model: model.clone(), messages, options: options.clone(), format: None };
 
             let mut reply = String::new();
             let mut limiter = ReplyLimiter::new(soft_limit(limits));
@@ -685,6 +867,7 @@ impl ChatService {
                     }
                     self.after_reply(mode, end.reason, &reply, clock.ts_ms);
                     save(reply, matches!(end.reason, EndReason::Incomplete | EndReason::Length));
+                    outcome.memory_now = self.memory_due_now(&text);
                     emit(ChatEvent::Done { reason: end.reason, usage: end.usage });
                 }
                 Err(e) if e.kind == ErrorKind::TooLong && !retried && reply.is_empty() => {

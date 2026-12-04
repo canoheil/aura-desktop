@@ -6,6 +6,10 @@ use crate::ai::{
     ChatProvider,
 };
 use crate::chat::{Budget, Clock, HistoryView};
+use crate::memory::{
+    self,
+    facts::{same_fact, Category, Fact, FactSource},
+};
 use crate::persona::Mood;
 use crate::probe::ProbeEvent;
 use crate::settings::{AiSettings, PersonaSettings, Settings, SettingsPatch};
@@ -44,7 +48,7 @@ pub fn set_click_through(window: WebviewWindow, ignore: bool) -> Result<(), Stri
 
 // ───────────────────────────── chat & AI (phase 2) ─────────────────────────────
 
-fn provider_for(cfg: &AiSettings) -> Result<OllamaProvider, AiError> {
+pub(crate) fn provider_for(cfg: &AiSettings) -> Result<OllamaProvider, AiError> {
     OllamaProvider::new(&cfg.base_url, Duration::from_secs(cfg.timeout_secs.into()))
 }
 
@@ -72,6 +76,8 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, text: String, on_ev
     }
     let conf = state.chat_config();
     let chat = state.chat.clone();
+    // Chat has priority over a scheduled or running memory pass (one GPU, one request at a time).
+    state.memory_pass.cancel();
     let (turn_id, token) = chat.begin();
     tauri::async_runtime::spawn(async move {
         let emit = move |ev: ChatEvent| {
@@ -86,6 +92,12 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, text: String, on_ev
                     eprintln!("[aura] chat: using model {model}");
                     crate::remember_model(&app, model);
                 }
+                // Still the newest turn (not replaced by another message): memory pass now or when idle.
+                if chat.finish(turn_id) {
+                    let delay = if outcome.memory_now { Duration::ZERO } else { crate::MEMORY_IDLE };
+                    crate::schedule_memory_pass(&app, delay);
+                }
+                return;
             }
             Err(e) => emit(ChatEvent::Error { kind: e.kind, message: e.message }),
         }
@@ -104,15 +116,107 @@ pub fn history_list(state: State<'_, AppState>) -> HistoryView {
     state.chat.history_view()
 }
 
+/// Deletes the conversation (also from the memory database); facts stay.
 #[tauri::command]
-pub fn history_clear(state: State<'_, AppState>) {
+pub fn history_clear(app: AppHandle, state: State<'_, AppState>) {
+    state.memory_pass.cancel();
     state.chat.clear();
+    crate::emit_memory_changed(&app, true);
 }
 
-/// "شروع تازه": the conversation so far stays in the panel but is no longer sent to the model.
+/// "شروع تازه": the conversation so far stays in the panel but is no longer sent to the model; the memory
+/// pass folds it into the summary right away.
 #[tauri::command]
-pub fn history_fresh_start(state: State<'_, AppState>) {
-    state.chat.fresh_start();
+pub fn history_fresh_start(app: AppHandle, state: State<'_, AppState>) {
+    if state.chat.fresh_start() {
+        crate::schedule_memory_pass(&app, Duration::ZERO);
+    }
+}
+
+// ───────────────────────────── memory (phase 4) ─────────────────────────────
+
+/// The memory tab's view.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryView {
+    /// False when the database couldn't be opened (nothing is remembered this session).
+    available: bool,
+    facts: Vec<Fact>,
+    /// Summary of the conversation before the messages still sent word for word (English).
+    summary: String,
+    /// Stored messages.
+    messages: i64,
+    /// Unix ms of the last memory pass that wrote something.
+    last_pass_at: Option<i64>,
+}
+
+fn memory_view(state: &AppState) -> Result<MemoryView, String> {
+    let Some(store) = state.chat.store() else {
+        return Ok(MemoryView { available: false, facts: Vec::new(), summary: String::new(), messages: 0, last_pass_at: None });
+    };
+    let err = |e: rusqlite::Error| e.to_string();
+    Ok(MemoryView {
+        available: true,
+        facts: store.facts().map_err(err)?,
+        summary: store.summary().map_err(err)?,
+        messages: store.message_count().map_err(err)?,
+        last_pass_at: store.last_pass_at().map_err(err)?,
+    })
+}
+
+fn memory_store(state: &AppState) -> Result<&std::sync::Arc<memory::store::Store>, String> {
+    state.chat.store().ok_or_else(|| "memory is unavailable".to_string())
+}
+
+#[tauri::command]
+pub fn memory_get(state: State<'_, AppState>) -> Result<MemoryView, String> {
+    memory_view(&state)
+}
+
+/// Adds a fact in the user's own words. Errors: "empty", "duplicate".
+#[tauri::command]
+pub fn memory_fact_add(app: AppHandle, state: State<'_, AppState>, text: String) -> Result<MemoryView, String> {
+    let store = memory_store(&state)?;
+    let text = memory::user_fact_text(&text).ok_or("empty")?;
+    if store.facts().map_err(|e| e.to_string())?.iter().any(|f| same_fact(&f.text, &text)) {
+        return Err("duplicate".into());
+    }
+    store.add_fact(&text, Category::Other, 3, FactSource::User, local_clock().ts_ms).map_err(|e| e.to_string())?;
+    crate::emit_memory_changed(&app, false);
+    memory_view(&state)
+}
+
+/// Rewrites a fact; a memory pass never changes it afterwards. Errors: "empty", "not_found".
+#[tauri::command]
+pub fn memory_fact_update(app: AppHandle, state: State<'_, AppState>, id: i64, text: String) -> Result<MemoryView, String> {
+    let store = memory_store(&state)?;
+    let text = memory::user_fact_text(&text).ok_or("empty")?;
+    let facts = store.facts().map_err(|e| e.to_string())?;
+    let fact = facts.iter().find(|f| f.id == id).ok_or("not_found")?;
+    store.update_fact(id, &text, fact.category, fact.importance, FactSource::User, local_clock().ts_ms).map_err(|e| e.to_string())?;
+    crate::emit_memory_changed(&app, false);
+    memory_view(&state)
+}
+
+#[tauri::command]
+pub fn memory_fact_delete(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<MemoryView, String> {
+    let store = memory_store(&state)?;
+    if !store.delete_fact(id).map_err(|e| e.to_string())? {
+        return Err("not_found".into());
+    }
+    crate::emit_memory_changed(&app, false);
+    memory_view(&state)
+}
+
+/// "پاک کردن همه‌چیز": the whole conversation, every fact and the summary.
+#[tauri::command]
+pub fn memory_clear(app: AppHandle, state: State<'_, AppState>) -> Result<MemoryView, String> {
+    let store = memory_store(&state)?;
+    state.memory_pass.cancel();
+    state.chat.clear();
+    store.clear_all().map_err(|e| e.to_string())?;
+    crate::emit_memory_changed(&app, true);
+    memory_view(&state)
 }
 
 /// Where the context goes, for the saved settings or (settings window) an unsaved `num_ctx` / persona.
@@ -328,8 +432,15 @@ pub fn settings_set(app: AppHandle, state: State<'_, AppState>, patch: SettingsP
 }
 
 #[tauri::command]
-pub async fn settings_open(app: AppHandle) {
-    crate::open_settings(&app);
+pub async fn settings_open(app: AppHandle, tab: Option<String>) {
+    let tab = tab.filter(|t| matches!(t.as_str(), "ai" | "persona" | "memory"));
+    crate::open_settings_at(&app, tab);
+}
+
+/// The tab the settings window was opened for (once).
+#[tauri::command]
+pub fn settings_pending_tab(state: State<'_, AppState>) -> Option<String> {
+    state.settings_tab.lock().ok().and_then(|mut t| t.take())
 }
 
 /// Opens one of a few fixed web pages in the default browser (never an arbitrary URL from the webview).

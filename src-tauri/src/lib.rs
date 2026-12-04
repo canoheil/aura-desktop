@@ -6,6 +6,8 @@
 //! settings window (AI tab), first-run setup (find Ollama, pick or download a model) and the personality test.
 //! Phase 3: token calibration, context budget, "fresh start", long-message guard, mood, "be brief", persona
 //! tab (the user's own notes).
+//! Phase 4: memory — the conversation in SQLite (continues after a restart), facts and a running summary
+//! from a background memory pass, the `memory` prompt block, the memory tab.
 
 mod ai;
 mod chat;
@@ -13,6 +15,7 @@ mod commands;
 mod cursor;
 mod events;
 mod geometry;
+mod memory;
 mod persona;
 mod probe;
 mod settings;
@@ -47,6 +50,10 @@ const REVEAL_FALLBACK: Duration = Duration::from_secs(6);
 const SAVE_INTERVAL: Duration = Duration::from_secs(2);
 /// The settings window starts hidden (no white flash) and is shown by `frontend_ready`, or after this.
 const SETTINGS_REVEAL_FALLBACK: Duration = Duration::from_secs(4);
+/// Idle time after a reply before the memory pass reads the new messages.
+pub(crate) const MEMORY_IDLE: Duration = Duration::from_secs(120);
+/// Work left over from the last session waits this long after startup (Ollama may still be starting).
+const MEMORY_STARTUP_DELAY: Duration = Duration::from_secs(30);
 
 pub struct AppState {
     settings: Mutex<Settings>,
@@ -62,6 +69,10 @@ pub struct AppState {
     pull: tasks::TaskSlot,
     /// The running personality test (one at a time).
     probe: tasks::TaskSlot,
+    /// The scheduled or running memory pass (sending a message cancels it).
+    memory_pass: tasks::TaskSlot,
+    /// Tab the settings window should show when it opens (e.g. "memory" from the hint).
+    settings_tab: Mutex<Option<String>>,
     /// Last known Ollama status, to emit `EVENT_AI_STATUS` only on changes.
     ai_status: Mutex<Option<commands::AiStatus>>,
     /// Last mood sent to the main window, to emit `EVENT_MOOD` only on changes.
@@ -146,6 +157,19 @@ pub(crate) fn open_chat(app: &AppHandle) {
 /// Opens (or brings to front) the settings window. Must not run inside a synchronous command: creating a
 /// window there deadlocks on Windows (callers: tray menu, setup, the async `settings_open`).
 pub(crate) fn open_settings(app: &AppHandle) {
+    open_settings_at(app, None);
+}
+
+/// Opens (or focuses) the settings window, on `tab` if given ("ai", "persona", "memory").
+pub(crate) fn open_settings_at(app: &AppHandle, tab: Option<String>) {
+    if let Some(tab) = tab {
+        let open = app.get_webview_window(SETTINGS_WINDOW).is_some();
+        if open {
+            log_err("settings tab event", app.emit_to(SETTINGS_WINDOW, events::EVENT_SETTINGS_TAB, tab));
+        } else if let Ok(mut pending) = app.state::<AppState>().settings_tab.lock() {
+            *pending = Some(tab);
+        }
+    }
     if let Some(win) = app.get_webview_window(SETTINGS_WINDOW) {
         log_err("settings unminimize", win.unminimize());
         log_err("settings show", win.show());
@@ -250,6 +274,86 @@ pub(crate) fn on_menu_event(app: &AppHandle, id: &str) {
     }
 }
 
+/// Schedules the memory pass after `delay` (zero = now), replacing a scheduled or running one.
+pub(crate) fn schedule_memory_pass(app: &AppHandle, delay: Duration) {
+    let state = app.state::<AppState>();
+    if state.chat.store().is_none() {
+        return;
+    }
+    let (job, token) = state.memory_pass.begin();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let waited = tokio::select! {
+            biased;
+            _ = token.cancelled() => false,
+            _ = tokio::time::sleep(delay) => true,
+        };
+        if waited {
+            run_memory_pass(&app, &state, &token).await;
+        }
+        state.memory_pass.finish(job);
+    });
+}
+
+async fn run_memory_pass(app: &AppHandle, state: &AppState, token: &tokio_util::sync::CancellationToken) {
+    let Some(store) = state.chat.store() else { return };
+    if !memory::has_work(store) {
+        return;
+    }
+    let conf = state.chat_config();
+    let provider = match commands::provider_for(&conf.ai) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[aura] memory pass: {e}");
+            return;
+        }
+    };
+    let now = chrono::Local::now();
+    match memory::run_pass(&state.chat, &provider, &conf, *now.offset(), now.timestamp_millis(), token).await {
+        Ok(report) => {
+            if report.folded {
+                eprintln!("[aura] memory: summary updated");
+            }
+            if !report.learned.is_empty() {
+                eprintln!("[aura] memory: learned {} fact(s)", report.learned.len());
+                let facts = report.learned.into_iter().map(|f| f.text).collect();
+                log_err("memory learned event", app.emit_to(MAIN_WINDOW, events::EVENT_MEMORY_LEARNED, events::MemoryLearned { facts }));
+            }
+            if report.changed {
+                emit_memory_changed(app, false);
+            }
+        }
+        Err(e) if e.kind == ai::types::ErrorKind::Cancelled => {}
+        Err(e) => eprintln!("[aura] memory pass: {e}"),
+    }
+}
+
+pub(crate) fn emit_memory_changed(app: &AppHandle, conversation_cleared: bool) {
+    log_err("memory changed event", app.emit(events::EVENT_MEMORY_CHANGED, events::MemoryChanged { conversation_cleared }));
+}
+
+/// `%APPDATA%\aura-desktop\aura.db`; if it can't be opened at all, an in-memory database for this session.
+fn open_memory_store(app: &tauri::App) -> Option<Arc<memory::store::Store>> {
+    let opened = match app.path().app_data_dir() {
+        Ok(dir) => memory::store::Store::open(&dir.join("aura.db")),
+        Err(e) => {
+            eprintln!("[aura] memory: no data dir ({e})");
+            memory::store::Store::open_in_memory()
+        }
+    };
+    match opened.or_else(|e| {
+        eprintln!("[aura] memory: database unavailable ({e}); this session won't be remembered");
+        memory::store::Store::open_in_memory()
+    }) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(e) => {
+            eprintln!("[aura] memory: disabled ({e})");
+            None
+        }
+    }
+}
+
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let settings_path = match app.path().app_config_dir() {
         Ok(dir) => Some(dir.join("settings.json")),
@@ -268,6 +372,12 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     window::apply_initial(&win, &settings)?;
 
     let tray = tray::create(app.handle(), &settings)?;
+    let store = open_memory_store(app);
+    let memory_pending = store.as_deref().is_some_and(memory::has_work);
+    let chat = match store {
+        Some(store) => chat::ChatService::with_store(store),
+        None => chat::ChatService::new(),
+    };
     app.manage(AppState {
         settings: Mutex::new(settings),
         settings_path,
@@ -275,9 +385,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         revealed: AtomicBool::new(false),
         debug,
         tray: Mutex::new(Some(tray)),
-        chat: Arc::new(chat::ChatService::new()),
+        chat: Arc::new(chat),
         pull: tasks::TaskSlot::default(),
         probe: tasks::TaskSlot::default(),
+        memory_pass: tasks::TaskSlot::default(),
+        settings_tab: Mutex::new(None),
         ai_status: Mutex::new(None),
         mood: Mutex::new(None),
     });
@@ -314,6 +426,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
         }),
     );
+    if memory_pending {
+        schedule_memory_pass(app.handle(), MEMORY_STARTUP_DELAY);
+    }
     // First run: the setup screen (find Ollama, pick or download a model) opens next to Aura.
     if first_run {
         open_settings(app.handle());
@@ -358,7 +473,13 @@ pub fn run() {
             commands::settings_get,
             commands::settings_set,
             commands::settings_open,
-            commands::open_external
+            commands::settings_pending_tab,
+            commands::open_external,
+            commands::memory_get,
+            commands::memory_fact_add,
+            commands::memory_fact_update,
+            commands::memory_fact_delete,
+            commands::memory_clear
         ])
         .setup(setup)
         .on_window_event(|win, event| {

@@ -303,4 +303,54 @@ describe('ChatController', () => {
     expect(chat.history).toHaveLength(2);
     expect(chat.windowStart).toBe(2);
   });
+
+  it('shows "noted" after a memory pass, and its click opens the memory tab', async () => {
+    chat.memoryLearned([]);
+    expect(chat.memoryHint).toBeNull();
+    chat.memoryLearned(['Kano has a cat named Mochi.']);
+    expect(chat.memoryHint).toEqual(['Kano has a cat named Mochi.']);
+    vi.advanceTimersByTime(8000);
+    expect(chat.memoryHint).toBeNull();
+
+    chat.memoryLearned(['Kano likes green tea.']);
+    chat.openMemory();
+    expect(chat.memoryHint).toBeNull();
+    expect(settingsOpen).toHaveBeenLastCalledWith('memory');
+  });
+
+  it('the "noted" hint stays with an open bubble and goes away with a new message', async () => {
+    let emit = send('remember: I hate mornings');
+    emit({ type: 'start', messageId: 'a1', model: 'gemma4:e2b' });
+    emit({ type: 'delta', text: '[[emo:smile]] Noted.' });
+    emit({ type: 'done', reason: 'stop', usage: null });
+    await vi.advanceTimersByTimeAsync(1500);
+    chat.isBubbleHovered = () => true; // being read: the bubble stays, and the hint with it
+    chat.memoryLearned(['Kano hates mornings.']);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(chat.bubble).not.toBeNull();
+    expect(chat.memoryHint).not.toBeNull();
+    emit = send('and coffee');
+    expect(chat.memoryHint).toBeNull();
+    emit({ type: 'error', kind: 'cancelled', message: 'cancelled' });
+  });
+
+  it('empties the history when the memory tab deletes everything', async () => {
+    const { historyList } = await import('../ipc/chat');
+    vi.mocked(historyList).mockResolvedValueOnce({ entries: [{ id: 'u1', role: 'user', text: 'hi', ts: 1, partial: false }], windowStart: 0 });
+    await chat.refreshHistory();
+    expect(chat.history).toHaveLength(1);
+    chat.memoryChanged({ conversationCleared: false });
+    expect(chat.history).toHaveLength(1);
+    chat.memoryChanged({ conversationCleared: true });
+    expect(chat.history).toHaveLength(0);
+  });
+
+  it('ignores the echo of its own clear, so a message sent right after survives', async () => {
+    await chat.clearHistory();
+    const emit = send('hello again');
+    emit({ type: 'start', messageId: 'a2', model: 'gemma4:e2b' });
+    chat.memoryChanged({ conversationCleared: true });
+    emit({ type: 'delta', text: 'Hi.' });
+    expect(chat.phase).not.toBe('idle');
+  });
 });

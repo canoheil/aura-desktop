@@ -48,6 +48,9 @@ export interface Strings {
   /** First words after the setup (with a wave). */
   firstHello: string;
   openSettings: string;
+  /** Faint line under the bubble after a memory pass learned something; clicking opens the memory tab. */
+  memoryHint: string;
+  memoryHintTitle: string;
   /** Aura's own lines for errors and notes (spoken in character, short). */
   err: {
     unreachable: string;
@@ -75,7 +78,7 @@ export const STRINGS: Record<Lang, Strings> = {
     clearConfirm: 'مطمئنی؟',
     freshStart: 'شروع تازه',
     freshStartHint: 'گفتگو اینجا می‌مونه، ولی Aura از این به بعد از صفر شروع می‌کنه',
-    windowDivider: 'از اینجا به بعد یادمه',
+    windowDivider: 'بالاتر از اینجا رو فقط خلاصه‌وار یادمه',
     inputTooLong: 'این پیام برای حافظه این مدل زیادی بلنده؛ کوتاه‌ترش کن.',
     you: 'تو',
     aura: 'Aura',
@@ -84,6 +87,8 @@ export const STRINGS: Record<Lang, Strings> = {
     offline: 'Ollama در دسترس نیست',
     firstHello: 'سلام! من اینجام. هر وقت خواستی روم کلیک کن یا Ctrl+Alt+A رو بزن.',
     openSettings: 'تنظیمات',
+    memoryHint: 'یادم موند ✓',
+    memoryHintTitle: 'دیدن چیزایی که یادمه',
     err: {
       unreachable: 'به Ollama وصل نمی‌شم. روشنه؟',
       modelMissing: (m) => `مدل ${m || 'انتخاب‌شده'} نصب نیست. از تنظیمات دانلودش کن یا یکی دیگه انتخاب کن.`,
@@ -108,7 +113,7 @@ export const STRINGS: Record<Lang, Strings> = {
     clearConfirm: 'Sure?',
     freshStart: 'Fresh start',
     freshStartHint: 'The conversation stays here, but Aura starts over from now on',
-    windowDivider: 'I remember from here on',
+    windowDivider: 'Above this I only remember the gist',
     inputTooLong: "Too long for this model's memory; shorten it.",
     you: 'You',
     aura: 'Aura',
@@ -117,6 +122,8 @@ export const STRINGS: Record<Lang, Strings> = {
     offline: 'Ollama is not reachable',
     firstHello: "Hi! I'm here. Click me or press Ctrl+Alt+A whenever you want to talk.",
     openSettings: 'Settings',
+    memoryHint: 'Noted ✓',
+    memoryHintTitle: 'See what I remember',
     err: {
       unreachable: "I can't reach Ollama. Is it running?",
       modelMissing: (m) => `The model ${m || ''} isn't installed. Download it or pick another one in Settings.`.replace('  ', ' '),

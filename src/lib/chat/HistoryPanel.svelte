@@ -1,7 +1,8 @@
 <script lang="ts">
-  // Conversation history (this session; persistent memory comes in phase 4). Each message picks its own
-  // direction (dir=auto), so Persian and English mix correctly. Messages above the divider are no longer
-  // sent to the model ("شروع تازه", or trimmed to fit the context) and are shown dimmed.
+  // Conversation history, stored by Rust (it continues after a restart; the newest 400 messages are shown).
+  // Each message picks its own direction (dir=auto), so Persian and English mix correctly. Messages above
+  // the divider are no longer sent to the model word for word ("شروع تازه", or folded into the memory
+  // summary to fit the context) and are shown dimmed.
   import type { ChatController } from './chat.svelte';
   import { stripTags } from './tags';
 
@@ -10,7 +11,12 @@
   let confirming = $state(false);
   let confirmTimer = 0;
 
-  const time = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  /** "14:05" today, "Nov 24 · 22:10" on earlier days. */
+  function time(ts: number): string {
+    const d = new Date(ts);
+    const clock = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return d.toDateString() === new Date().toDateString() ? clock : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} · ${clock}`;
+  }
   const live = $derived(chat.phase !== 'idle' && chat.bubble?.text ? chat.bubble.text : null);
   /** Something is still in the model's context that a fresh start would drop. */
   const canFreshStart = $derived(chat.windowStart < chat.history.length);

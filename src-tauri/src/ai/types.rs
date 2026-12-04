@@ -41,6 +41,9 @@ pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<Message>,
     pub options: GenOptions,
+    /// Structured output: a JSON schema the reply must follow (Ollama `format`). `None` for chat replies;
+    /// the memory pass uses it.
+    pub format: Option<serde_json::Value>,
 }
 
 /// One decoded piece of a streamed reply, handed to the caller as it arrives.

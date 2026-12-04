@@ -180,7 +180,7 @@ pub async fn run(
         vision: has_cap(caps.as_ref(), "vision"),
         context_length: caps.as_ref().and_then(|c| c.context_length),
     });
-    let system = Message::new(Role::System, persona::system_prompt(persona_cfg, options.num_ctx));
+    let system = Message::new(Role::System, persona::system_prompt(persona_cfg, options.num_ctx, None));
 
     for (lang, prompt) in SAMPLES {
         emit(ProbeEvent::SampleStart { lang, prompt: prompt.to_string() });
@@ -188,6 +188,7 @@ pub async fn run(
             model: model.clone(),
             messages: vec![system.clone(), Message::new(Role::User, format!("{}\n{prompt}", persona::turn_line(now, Mood::Neutral, false)))],
             options: options.clone(),
+            format: None,
         };
         let mut reply = String::new();
         let mut limiter = ReplyLimiter::new(soft_limit(limits));

@@ -3,9 +3,11 @@
 //   /offline  → Ollama unreachable        /missing → model not installed
 //   /slow     → 9 s before the first word ("waking up")
 //   /cut      → stream ends without done   /think   → reasoning tokens first
+//   "یادت باشه …" / "remember …" → a fact is "learned" after the reply (the "یادم موند ✓" hint)
 // Mood and budget are simplified versions of the Rust ones (persona/mood.rs, chat.rs `budget`).
 import { estimateTokens, PER_MESSAGE_TOKENS } from '../chat/budget';
 import type { AiStatus, Budget, ChatEvent, HistoryEntry, HistoryView, Mood } from './chat';
+import { memoryMock } from './memoryMock';
 
 const FA = [
   '[[emo:neutral]] بد نیستم. تو چی، باز تا دیروقت بیدار موندی؟',
@@ -81,6 +83,7 @@ class MockChat {
       const feeling = [...reply.matchAll(/\[\[emo:(\w+)\]\]/g)].map((m) => MOODS[m[1]]).filter(Boolean).pop();
       if (feeling) this.lastMood = { mood: feeling, at: Date.now() };
       emit({ type: 'done', reason: t === '/cut' ? 'incomplete' : 'stop', usage: { prompt: 420, completion: 30 } });
+      if (/یادت\s*\u200c?\s*باشه|remember/i.test(t)) setTimeout(() => memoryMock.learn(`Kano asked Aura to remember: ${t.slice(0, 80)}`), 1500);
     } catch {
       if (reply) this.entries.push({ id, role: 'assistant', text: reply, ts: Date.now(), partial: true });
       emit({ type: 'error', kind: 'cancelled', message: 'cancelled' });
@@ -130,7 +133,7 @@ class MockChat {
       safety: numCtx - usable,
       reply,
       persona,
-      memory: 0,
+      memory: 120,
       tools: 0,
       history,
       room,

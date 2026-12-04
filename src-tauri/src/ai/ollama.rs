@@ -254,7 +254,7 @@ impl PullTracker {
 }
 
 pub fn chat_body(req: &ChatRequest) -> Value {
-    json!({
+    let mut body = json!({
         "model": req.model,
         "messages": req.messages,
         "stream": true,
@@ -269,7 +269,11 @@ pub fn chat_body(req: &ChatRequest) -> Value {
             "temperature": req.options.temperature,
             "num_predict": req.options.num_predict,
         },
-    })
+    });
+    if let Some(format) = &req.format {
+        body["format"] = format.clone();
+    }
+    body
 }
 
 impl OllamaProvider {
@@ -503,6 +507,7 @@ mod tests {
             model: "gemma4:e2b".into(),
             messages: vec![Message::new(Role::System, "s"), Message::new(Role::User, "سلام")],
             options: GenOptions { num_ctx: 8192, temperature: 0.8, num_predict: 200, keep_alive: "30m".into(), think: false },
+            format: None,
         };
         let b = chat_body(&req);
         assert_eq!(b["stream"], json!(true));
@@ -513,6 +518,10 @@ mod tests {
         assert_eq!(b["options"]["num_ctx"], json!(8192));
         assert_eq!(b["options"]["num_predict"], json!(200));
         assert_eq!(b["messages"][1], json!({"role":"user","content":"سلام"}));
+        assert!(b.get("format").is_none());
+        let schema = json!({"type": "object"});
+        let b = chat_body(&ChatRequest { format: Some(schema.clone()), ..req });
+        assert_eq!(b["format"], schema);
     }
 
     #[test]
@@ -644,6 +653,7 @@ mod tests {
             model: "m".into(),
             messages: vec![Message::new(Role::User, "hi")],
             options: GenOptions { num_ctx: 4096, temperature: 0.8, num_predict: 200, keep_alive: "30m".into(), think: false },
+            format: None,
         }
     }
 

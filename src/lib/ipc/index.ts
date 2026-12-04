@@ -16,6 +16,9 @@ export const EVENTS = {
   aiStatus: 'aura://ai-status',
   firstHello: 'aura://first-hello',
   mood: 'aura://mood',
+  memoryLearned: 'aura://memory-learned',
+  memoryChanged: 'aura://memory-changed',
+  settingsTab: 'aura://settings-tab',
 } as const;
 
 export interface AppState {

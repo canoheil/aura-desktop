@@ -27,6 +27,8 @@ tokio = { version = "1.54", features = ["macros", "rt", "sync", "time"] }
 tokio-util = "0.7.20"
 async-trait = "0.1.89"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# Memory (phase 4): %APPDATA%\aura-desktop\aura.db. `bundled` compiles SQLite in (nothing to install on Windows).
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [dev-dependencies]
 # Fake Ollama server in the provider tests.

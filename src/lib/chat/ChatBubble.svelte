@@ -1,5 +1,7 @@
 <script lang="ts">
   // Speech bubble beside Aura's head: the reply as it is typed, a caret while typing, an optional muted note.
+  // After a memory pass learned something, a faint "یادم موند ✓" under it (on its own if no bubble is open);
+  // clicking it opens the memory tab.
   import { fade } from 'svelte/transition';
   import type { ChatController } from './chat.svelte';
 
@@ -32,12 +34,21 @@
         <button class="action" type="button" onclick={() => chat.openSettings()}>{chat.t.openSettings}</button>
       {/if}
     </div>
+    {#if chat.memoryHint && !b.typing}
+      <button class="memory-hint" type="button" dir="auto" title={chat.t.memoryHintTitle} onclick={() => chat.openMemory()} transition:fade={{ duration: 220 }}>
+        {chat.t.memoryHint}
+      </button>
+    {/if}
     {#if !b.typing}
       <button class="close icon-btn" type="button" title={chat.t.close} aria-label={chat.t.close} onclick={() => chat.dismissBubble()}>
         <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
       </button>
     {/if}
   </div>
+{:else if chat.memoryHint}
+  <button class="memory-hint alone glass" type="button" dir="auto" title={chat.t.memoryHintTitle} data-interactive onclick={() => chat.openMemory()} transition:fade={{ duration: 220 }}>
+    {chat.t.memoryHint}
+  </button>
 {/if}
 
 <style>
@@ -103,6 +114,31 @@
   }
   .text + .note {
     margin-top: 4px;
+  }
+  .memory-hint {
+    display: block;
+    margin: 4px 0 -4px auto;
+    padding: 0 2px;
+    border: 0;
+    background: transparent;
+    color: rgba(185, 168, 240, 0.62);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: color 0.15s;
+  }
+  .memory-hint:hover,
+  .memory-hint:focus-visible {
+    color: #e6e3ff;
+    text-decoration: underline dotted;
+  }
+  .memory-hint.alone {
+    position: absolute;
+    right: 262px;
+    top: 72px;
+    margin: 0;
+    padding: 2px 12px;
+    border-radius: 99px;
   }
   .close {
     position: absolute;

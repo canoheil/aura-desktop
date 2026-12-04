@@ -280,13 +280,15 @@ type ChatEvent =
 | `ai_test_model` / `ai_test_cancel` | تست شخصیت (Channel)، بیرون از تاریخچه گفتگو |
 | `settings_get` / `settings_set` | تنظیمات (شامل آدرس Ollama، مدل، num_ctx، keep_alive، think). `settings_set` فقط `ai` و `firstRunDone` رو می‌گیره، نه اندازه و جای پنجره |
 | `settings_open` / `open_external` | باز کردن پنجره تنظیمات / باز کردن چند لینک ثابت (صفحه دانلود Ollama) در مرورگر |
-| `memory_facts_list` / `memory_fact_update` / `memory_fact_delete` | حافظه |
+| `history_fresh_start` / `chat_budget` / `mood_get` | شروع تازه / تقسیم context / mood فعلی (فاز ۳) |
+| `memory_get` / `memory_fact_add` / `memory_fact_update` / `memory_fact_delete` / `memory_clear` | تب حافظه (فاز ۴). همه `MemoryView` برمی‌گردونن: `{available, facts, summary, messages, lastPassAt}`. خطاها: `empty`، `duplicate`، `not_found`. `memory_clear` = «پاک کردن همه‌چیز» (پیام‌ها + Factها + خلاصه) |
+| `settings_open{tab?}` / `settings_pending_tab` | باز کردن تنظیمات روی یه تب (`ai`، `persona`، `memory`)؛ اگه پنجره بازه رویداد `aura://settings-tab`، وگرنه پنجره تازه موقع شروع تب رو می‌پرسه |
 | `tool_confirm` | پاسخ کاربر به درخواست مجوز |
 | `set_click_through` | Click-through |
 
 ### رویدادهای سراسری (Rust → Frontend)
 
-`cursor`، `proactive_message`، `reminder_due`، `ai_status_changed` (`aura://ai-status`)، `settings_changed` (`aura://settings-changed`)، `first_hello` (`aura://first-hello`، بعد از اولین اجرا: Aura دست تکون می‌ده و سلام می‌کنه)
+`cursor`، `proactive_message`، `reminder_due`، `ai_status_changed` (`aura://ai-status`)، `settings_changed` (`aura://settings-changed`)، `first_hello` (`aura://first-hello`، بعد از اولین اجرا: Aura دست تکون می‌ده و سلام می‌کنه)، `mood` (`aura://mood`)، `memory_learned` (`aura://memory-learned` `{facts}`، فقط پنجره اصلی: «یادم موند ✓»)، `memory_changed` (`aura://memory-changed` `{conversationCleared}`)، `settings_tab` (`aura://settings-tab`)
 
 > `ai_status` و `ai_models` و `ai_model_caps` و `ai_pull_model` یه `baseUrl` اختیاری هم می‌گیرن تا پنجره تنظیمات بتونه آدرسی رو که هنوز ذخیره نشده امتحان کنه.
 
@@ -294,51 +296,47 @@ type ChatEvent =
 
 ## 🧩 حافظه (SQLite)
 
-مسیر: `%APPDATA%\aura-desktop\aura.db`
+مسیر: `%APPDATA%\aura-desktop\aura.db` (`memory/store.rs`، rusqlite با SQLite داخلی، WAL). اگه باز نشه، یه دیتابیس توی حافظه برای همین اجرا (تب حافظه می‌گه چیزی یادش نمی‌مونه).
 
 ```sql
-CREATE TABLE messages (
-  id INTEGER PRIMARY KEY,
-  role TEXT NOT NULL,            -- user | assistant | tool | proactive
-  content TEXT NOT NULL,
-  emotion TEXT,
-  model TEXT,
-  created_at INTEGER NOT NULL
+CREATE TABLE messages (          -- کل گفتگو، برای همیشه (فقط «پاک کردن» حذفش می‌کنه)
+  id INTEGER PRIMARY KEY AUTOINCREMENT,   -- ترتیب؛ بعد از پاک کردن هم دوباره استفاده نمی‌شه
+  uid TEXT NOT NULL UNIQUE,               -- id پیام در frontend (u12 / a13)
+  role TEXT NOT NULL,                     -- user | assistant
+  content TEXT NOT NULL,                  -- جواب Aura با تگ‌ها، همون‌طور که اومده
+  partial INTEGER NOT NULL DEFAULT 0,     -- جواب نصفه (لغو / قطع)
+  created_at INTEGER NOT NULL             -- unix ms
 );
 
 CREATE TABLE facts (
   id INTEGER PRIMARY KEY,
-  content TEXT NOT NULL,         -- "اسم کاربر کانو است"
-  category TEXT,                 -- identity | preference | event | other
-  importance INTEGER DEFAULT 1,  -- 1..5
+  content TEXT NOT NULL,                  -- "Kano has a cat named Mochi." (همیشه انگلیسی، حداکثر ۲۴۰ حرف)
+  category TEXT NOT NULL DEFAULT 'other', -- identity | preference | event | other
+  importance INTEGER NOT NULL DEFAULT 3,  -- 1..5
+  source TEXT NOT NULL DEFAULT 'pass',    -- pass | user (دور حافظه هیچ‌وقت نوشته کاربر رو عوض نمی‌کنه)
   created_at INTEGER NOT NULL,
-  last_used_at INTEGER
+  updated_at INTEGER NOT NULL
 );
 
-CREATE TABLE summaries (
-  id INTEGER PRIMARY KEY,
-  from_message_id INTEGER,
-  to_message_id INTEGER,
-  content TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-
-CREATE TABLE reminders (
-  id INTEGER PRIMARY KEY,
-  text TEXT NOT NULL,
-  due_at INTEGER NOT NULL,
-  status TEXT DEFAULT 'pending'  -- pending | fired | cancelled
-);
-
-CREATE TABLE kv (                -- mood، آمار
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
+CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ```
 
-- **Facts** از سه راه ثبت می‌شن: «دور حافظه» موقع بیکاری (پایین)، ابزار `memory` وقتی کاربر صریحاً می‌گه «یادت باشه...»، و دستی از تنظیمات. **همیشه به انگلیسی** ذخیره می‌شن.
+**نشانگرها در `kv`** (همه id پیام):
+
+| کلید | معنی |
+|---|---|
+| `window_after` | پیام‌های بعد از این کلمه‌به‌کلمه برای مدل فرستاده می‌شن (پنجره) |
+| `summary_upto` | خلاصه تا این پیام رو پوشش می‌ده. اگه `window_after > summary_upto` باشه، یه تیکه «در انتظار خلاصه» هست |
+| `facts_upto` | Factهای پیام‌ها تا اینجا استخراج شده |
+| `summary` / `last_pass_at` | متن خلاصه (انگلیسی، حداکثر ۸۰ کلمه) / زمان آخرین دور حافظه |
+| `epoch` | با هر پاک کردن یکی زیاد می‌شه؛ دور حافظه‌ای که قبلش شروع شده چیزی نمی‌نویسه |
+
+- **بعد از اجرای دوباره، همون‌جا ادامه می‌ده:** پنجره (`window_after` به بعد، حداکثر ۴۰۰ پیام) دوباره بارگذاری می‌شه و پنل تاریخچه هم از دیتابیس پر می‌شه. قدیمی‌ترها به‌شکل خلاصه + Factها توی بلوک `memory` پرامپت هستن. اگه از آخرین پیام بیش از چند ساعت گذشته باشه، خط `turn` یه یادداشت کوتاه می‌گیره (`(back after 14 hours)`) تا Aura بدونه وقت گذشته.
+- **بلوک `memory`** (`memory::prompt_block`، آخر system prompt): Factهای مهم‌تر و تازه‌تر اول، بعد خلاصه، تا سقف ۱۶۰ / ۴۰۰ توکن.
+- **Factها** از سه راه ثبت می‌شن: «دور حافظه» موقع بیکاری (پایین)، کلمات کلیدی (`یادت باشه|یادم باشه|remember`، فاز ۴: دور حافظه فوراً بعد از جواب اجرا می‌شه؛ ابزار `memory` در فاز ۵)، و دستی از تب حافظه. **همیشه به انگلیسی** ذخیره می‌شن. اگه دور حافظه چیز تازه یاد بگیره، زیر حباب یه «یادم موند ✓» کم‌رنگ میاد؛ کلیک روش تب حافظه رو باز می‌کنه.
+- **تب حافظه:** لیست Factها (اضافه، ویرایش، حذف)، خلاصه، تعداد پیام‌ها، زمان آخرین دور حافظه، و **پاک کردن همه‌چیز** (با تأیید). هیچ چیزی خودکار پاک نمی‌شه.
 - **بودجه توکن:** بخش «بودجه Context» پایین.
-- **دور حافظه (Memory pass):** وقتی کاربر بیش از ۲ دقیقه بیکار باشه و پیام‌های پردازش‌نشده وجود داشته باشن (یا وقتی تاریخچه به آستانه فشرده‌سازی برسه، بخش «چرخه عمر تاریخچه»)، با همون مدل (یا «مدل کمکی» کوچیک‌تر) یه درخواست جدا فرستاده می‌شه که **هم Factهای جدید رو استخراج می‌کنه و هم خلاصه رو به‌روز می‌کنه** (خروجی JSON، به انگلیسی، خلاصه حداکثر ۸۰ کلمه). این کار توی پس‌زمینه انجام می‌شه تا GPU موقع جواب دادن درگیر نباشه.
+- **دور حافظه (Memory pass, `memory/pass.rs`):** وقتی کاربر بیش از ۲ دقیقه بیکار باشه و پیام‌های پردازش‌نشده وجود داشته باشن (یا ۳۰ ثانیه بعد از شروع برنامه اگه کاری مونده، یا فوراً بعد از «یادت باشه…»، یا وقتی تاریخچه به آستانه فشرده‌سازی برسه، بخش «چرخه عمر تاریخچه»)، با همون مدل یه درخواست جدا (`format` = JSON schema، `think: false`، دمای پایین) فرستاده می‌شه که **هم Factهای جدید رو استخراج می‌کنه و هم خلاصه رو به‌روز می‌کنه** (خروجی JSON، به انگلیسی، خلاصه حداکثر ۸۰ کلمه). Factهای تکراری ادغام می‌شن (حداکثر ۸ مورد در هر دور، ۳۰۰ در کل). این کار توی پس‌زمینه انجام می‌شه تا GPU موقع جواب دادن درگیر نباشه؛ هر پیام تازه لغوش می‌کنه. اگه خروجی خراب بود یه بار دوباره امتحان می‌کنه، بعد اون تیکه رو رد می‌کنه تا گیر نکنه.
 
 ---
 
@@ -452,7 +450,7 @@ Aura باید مثل یه آدم توی چت جواب بده، نه مثل یه 
 | مدلی که thinking اش خاموش نمی‌شه | سهم جواب به **۱۵۰۰** می‌رسه (سقف کوتاه بودن جواب از طریق توقف نرم اعمال می‌شه، نه num_predict)، چون توکن‌های فکر کردن هم موقع تولید جا می‌گیرن |
 | خطای 400 «prompt too long» از Ollama | تخمین اشتباه بوده: یه دسته از تاریخچه خارج می‌شه، کالیبراسیون اصلاح می‌شه، یه بار تلاش دوباره |
 | جواب به سقف رسید (`done_reason: "length"`) | جواب تا همین‌جا نمایش داده می‌شه + «…» |
-| «بیا از اول شروع کنیم» | دکمه **شروع تازه** در پنل تاریخچه: کل تاریخچه از پنجره مدل خارج می‌شه ولی توی پنل می‌مونه (کم‌رنگ، با خط «از اینجا به بعد یادمه»). از فاز ۴ قبلش خلاصه هم می‌شه (Factها می‌مونن) |
+| «بیا از اول شروع کنیم» | دکمه **شروع تازه** در پنل تاریخچه: کل تاریخچه از پنجره مدل خارج می‌شه ولی توی پنل می‌مونه (کم‌رنگ، با خط «بالاتر از اینجا رو فقط خلاصه‌وار یادمه»). بعدش دور حافظه اون بخش رو خلاصه می‌کنه (Factها می‌مونن) |
 
 ### KV cache (سرعت)
 

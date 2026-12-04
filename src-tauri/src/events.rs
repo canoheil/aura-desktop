@@ -16,6 +16,27 @@ pub const EVENT_FIRST_HELLO: &str = "aura://first-hello";
 /// Aura's mood changed (a reply's feeling, fading after ~10 min, sleepy at night). Payload: "neutral" |
 /// "happy" | "sad" | "annoyed" | "sleepy". Main window only.
 pub const EVENT_MOOD: &str = "aura://mood";
+/// A memory pass learned (or corrected) facts: the main window shows "یادم موند ✓". Payload:
+/// `MemoryLearned`. Main window only.
+pub const EVENT_MEMORY_LEARNED: &str = "aura://memory-learned";
+/// Facts, summary or the stored conversation changed (a pass, an edit, "delete everything"). Payload:
+/// `MemoryChanged`. To all windows.
+pub const EVENT_MEMORY_CHANGED: &str = "aura://memory-changed";
+/// Switch the open settings window to a tab (e.g. "memory" from the hint). Payload: the tab id.
+pub const EVENT_SETTINGS_TAB: &str = "aura://settings-tab";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryLearned {
+    /// The facts as stored (English).
+    pub facts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryChanged {
+    /// The conversation itself was deleted: the main window empties its history.
+    pub conversation_cleared: bool,
+}
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct CursorPayload {

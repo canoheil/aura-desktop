@@ -2,8 +2,8 @@
 //!
 //! The prompt text lives in docs/CHARACTER.md (```` ```text prompt:<name> ```` fences) and is compiled in
 //! from there, so the documented prompt, the token counter in tools/prompt_budget and the app can never
-//! drift apart. Blocks: `core`, `extended` (num_ctx ≥ 8192), `custom` (the user's own notes, settings tab
-//! "شخصیت") and `turn`; `memory` comes in phase 4.
+//! drift apart. Blocks: `core`, `extended` (num_ctx ≥ 8192), `memory` (facts + summary, phase 4), `custom`
+//! (the user's own notes, settings tab "شخصیت") and `turn`.
 //! There is no affection/level system: Aura is the same companion from the first message.
 
 mod mood;
@@ -24,6 +24,7 @@ pub const STANDARD_CTX: u32 = 8192;
 struct Blocks {
     core: String,
     extended: String,
+    memory: String,
     custom: String,
     turn: String,
 }
@@ -56,6 +57,7 @@ fn blocks() -> &'static Blocks {
         Blocks {
             core: get("core"),
             extended: get("extended"),
+            memory: get("memory"),
             custom: get("custom"),
             turn: get("turn"),
         }
@@ -70,15 +72,53 @@ fn fill(template: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
-/// The system message. Stable across turns (only `num_ctx` and the persona settings change it), so
-/// Ollama's KV cache can reuse it.
-pub fn system_prompt(persona: &PersonaSettings, num_ctx: u32) -> String {
-    let b = blocks();
+fn display_name(persona: &PersonaSettings) -> &str {
     let name = persona.user_name.trim();
-    let name = if name.is_empty() { "the user" } else { name };
+    if name.is_empty() {
+        "the user"
+    } else {
+        name
+    }
+}
+
+/// The `memory` block: what Aura knows about the user (`facts`, one per line) and the summary of the
+/// conversation before the messages still sent word for word. Lines without content are left out; `None`
+/// when there is nothing at all.
+pub fn memory_block(persona: &PersonaSettings, facts: &[&str], summary: &str) -> Option<String> {
+    let summary = summary.trim();
+    if facts.is_empty() && summary.is_empty() {
+        return None;
+    }
+    let name = display_name(persona);
+    let facts_text = facts.iter().map(|f| format!("- {}", f.trim())).collect::<Vec<_>>().join("\n");
+    let lines: Vec<&str> = blocks().memory.lines().collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let heads_facts = lines.get(i + 1).is_some_and(|next| next.contains("{facts}"));
+        if line.contains("{facts}") || heads_facts {
+            if facts.is_empty() {
+                continue;
+            }
+        } else if line.contains("{summary}") && summary.is_empty() {
+            continue;
+        }
+        // Values last: a "{...}" inside a fact stays as written.
+        out.push(fill(line, &[("user_name", name)]).replace("{facts}", &facts_text).replace("{summary}", summary));
+    }
+    Some(out.join("\n"))
+}
+
+/// The system message. Stable across turns (only `num_ctx`, the persona settings and — after a memory
+/// pass — the memory block change it), so Ollama's KV cache can reuse it.
+pub fn system_prompt(persona: &PersonaSettings, num_ctx: u32, memory: Option<&str>) -> String {
+    let b = blocks();
+    let name = display_name(persona);
     let mut parts = vec![fill(&b.core, &[("user_name", name)])];
     if num_ctx >= STANDARD_CTX && !b.extended.is_empty() {
         parts.push(fill(&b.extended, &[("user_name", name)]));
+    }
+    if let Some(m) = memory.map(str::trim).filter(|m| !m.is_empty()) {
+        parts.push(m.to_string());
     }
     let notes = persona.notes.trim();
     if !notes.is_empty() && !b.custom.is_empty() {
@@ -130,6 +170,19 @@ pub fn turn_line(now: NaiveDateTime, mood: Mood, brief: bool) -> String {
     }
 }
 
+/// A break longer than this (ms) is mentioned on the turn line.
+const GAP_NOTE_AFTER_MS: i64 = 3 * 3_600_000;
+
+/// Added to the turn line after a long break, so Aura knows the earlier messages are old ("yesterday we
+/// talked about…") instead of treating them as a minute ago.
+pub fn gap_note(gap_ms: i64) -> Option<String> {
+    if gap_ms < GAP_NOTE_AFTER_MS {
+        return None;
+    }
+    let hours = gap_ms / 3_600_000;
+    Some(if hours < 48 { format!("(back after {hours} hours)") } else { format!("(back after {} days)", hours / 24) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,23 +198,24 @@ mod tests {
         assert!(b.core.starts_with("You are Aura, {user_name}'s desktop companion"), "{}", b.core);
         assert!(b.extended.contains("Examples of your voice"));
         assert!(b.custom.contains("{notes}"));
+        assert!(b.memory.contains("{facts}") && b.memory.contains("{summary}"));
         assert!(b.turn.contains("{local_datetime}"));
     }
 
     #[test]
     fn user_notes_come_last_and_only_when_set() {
         let p = PersonaSettings { user_name: "Sara".into(), notes: "  Call me boss. Use {user_name} rarely.  ".into() };
-        let s = system_prompt(&p, 8192);
+        let s = system_prompt(&p, 8192, None);
         assert!(s.ends_with("Call me boss. Use {user_name} rarely."), "{s}");
         assert!(s.contains("Notes from Sara"));
-        assert!(!system_prompt(&persona("Sara"), 8192).contains("Notes from"));
+        assert!(!system_prompt(&persona("Sara"), 8192, None).contains("Notes from"));
         let blank = PersonaSettings { notes: " \n ".into(), ..persona("Sara") };
-        assert_eq!(system_prompt(&blank, 8192), system_prompt(&persona("Sara"), 8192));
+        assert_eq!(system_prompt(&blank, 8192, None), system_prompt(&persona("Sara"), 8192, None));
     }
 
     #[test]
     fn aura_is_a_long_time_companion_from_the_first_message() {
-        let p = system_prompt(&persona("Sara"), 8192);
+        let p = system_prompt(&persona("Sara"), 8192, None);
         assert!(p.contains("You've known Sara for a long time"));
         // no leftovers of the removed affection system
         for gone in ["Closeness", "[[aff", "only just met", "emotional distance"] {
@@ -171,7 +225,7 @@ mod tests {
 
     #[test]
     fn system_prompt_fills_every_placeholder() {
-        let p = system_prompt(&persona("Sara"), 8192);
+        let p = system_prompt(&persona("Sara"), 8192, None);
         assert!(p.starts_with("You are Aura, Sara's desktop companion"));
         assert!(p.contains("Examples of your voice"));
         assert!(!p.contains('{'), "unfilled placeholder in:\n{p}");
@@ -179,11 +233,39 @@ mod tests {
 
     #[test]
     fn compact_prompt_drops_extended_below_8k_and_handles_no_name() {
-        let p = system_prompt(&persona("  "), 4096);
+        let p = system_prompt(&persona("  "), 4096, None);
         assert!(p.starts_with("You are Aura, a desktop companion"));
         assert!(p.contains("You've known the user for a long time"));
         assert!(!p.contains("Examples of your voice"));
-        assert!(p.len() < system_prompt(&persona(""), 8192).len());
+        assert!(p.len() < system_prompt(&persona(""), 8192, None).len());
+    }
+
+    #[test]
+    fn memory_block_leaves_out_empty_parts() {
+        let p = persona("Sara");
+        assert_eq!(memory_block(&p, &[], "  "), None);
+        let both = memory_block(&p, &["Sara has a cat.", "Sara is 30."], "They talked about {jobs}.").unwrap();
+        assert_eq!(both, "About Sara:\n- Sara has a cat.\n- Sara is 30.\nEarlier: They talked about {jobs}.");
+        assert_eq!(memory_block(&p, &["Sara has a cat."], "").unwrap(), "About Sara:\n- Sara has a cat.");
+        assert_eq!(memory_block(&persona(""), &[], "They met.").unwrap(), "Earlier: They met.");
+    }
+
+    #[test]
+    fn memory_goes_before_the_users_notes() {
+        let p = PersonaSettings { user_name: "Sara".into(), notes: "Call me boss.".into() };
+        let block = memory_block(&p, &["Sara has a cat."], "").unwrap();
+        let s = system_prompt(&p, 8192, Some(&block));
+        let (m, n) = (s.find("About Sara:").unwrap(), s.find("Notes from Sara").unwrap());
+        assert!(s.find("Examples of your voice").unwrap() < m && m < n, "{s}");
+        assert_eq!(system_prompt(&p, 8192, Some("  ")), system_prompt(&p, 8192, None));
+    }
+
+    #[test]
+    fn long_breaks_are_noted() {
+        assert_eq!(gap_note(2 * 3_600_000), None);
+        assert_eq!(gap_note(-5), None);
+        assert_eq!(gap_note(14 * 3_600_000 + 5).as_deref(), Some("(back after 14 hours)"));
+        assert_eq!(gap_note(75 * 3_600_000).as_deref(), Some("(back after 3 days)"));
     }
 
     #[test]

@@ -197,8 +197,27 @@ export async function aiTestCancel(): Promise<void> {
   await invoke('ai_test_cancel');
 }
 
-export async function settingsOpen(): Promise<void> {
-  if (isTauri) await invoke('settings_open');
+/** Settings tabs that can be opened directly. */
+export type SettingsTab = 'ai' | 'persona' | 'memory';
+
+/** Opens (or focuses) the settings window, optionally on a tab. */
+export async function settingsOpen(tab?: SettingsTab): Promise<void> {
+  if (isTauri) await invoke('settings_open', { tab: tab ?? null });
+  else if (tab) window.open(`settings.html#${tab}`, '_blank');
+}
+
+/** The tab the settings window was opened for (asked once on start). */
+export async function settingsPendingTab(): Promise<SettingsTab | null> {
+  if (!isTauri) {
+    const hash = location.hash.slice(1);
+    return hash === 'ai' || hash === 'persona' || hash === 'memory' ? hash : null;
+  }
+  return invoke<SettingsTab | null>('settings_pending_tab');
+}
+
+/** The open settings window should switch to a tab. */
+export async function onSettingsTab(cb: (tab: SettingsTab) => void): Promise<UnlistenFn> {
+  return isTauri ? listen<SettingsTab>(EVENTS.settingsTab, (e) => cb(e.payload)) : () => {};
 }
 
 export async function openExternal(target: ExternalLink): Promise<void> {

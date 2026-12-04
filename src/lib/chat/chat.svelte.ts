@@ -8,6 +8,9 @@
 //   reply revealed           → rest; the bubble stays for a reading time, then fades
 //   error                    → error animation + an in-character line; unreachable → offline halo
 //
+// Memory (phase 4): the conversation is stored by Rust and continues after a restart (the history is loaded
+// on start); when a background memory pass learns something, a faint "یادم موند ✓" shows under the bubble.
+//
 // At rest the halo shows Aura's mood (Rust `persona::MoodTracker`, pushed as `aura://mood`): the feeling of
 // her recent replies for ~10 minutes, sleepy late at night. A reply's own feeling shows first, for a moment.
 import type { BaseState } from '../character/Director';
@@ -29,6 +32,7 @@ import {
   type HistoryEntry,
   type Mood,
 } from '../ipc/chat';
+import type { MemoryChanged } from '../ipc/memory';
 import { inputFill } from './budget';
 import { settingsOpen } from '../ipc/settings';
 import { emotionReaction, type EmotionAction, type EmotionReaction } from './emotionMap';
@@ -76,6 +80,9 @@ const LISTEN_IDLE_MS = 1800;
 const WAKING_MS = 8000;
 const STATUS_POLL_MS = 30_000;
 const MOOD_HOLD_MS = 8000;
+/** The "یادم موند ✓" hint stays at least this long (longer while the bubble it belongs to is open). */
+const MEMORY_HINT_MS = 8000;
+const SELF_CLEAR_ECHO_MS = 2000;
 
 export class ChatController {
   inputOpen = $state(false);
@@ -95,6 +102,8 @@ export class ChatController {
   model = $state('');
   /** Bumped to ask the input box to take focus. */
   focusRequest = $state(0);
+  /** A memory pass just learned something: the "یادم موند ✓" hint (facts as stored, for the tooltip). */
+  memoryHint = $state<string[] | null>(null);
   readonly t: Strings = $derived(STRINGS[this.lang]);
   /** Draft size relative to what the model can take (> 1 = too long to send). */
   readonly inputFill: number = $derived(inputFill(this.draft, this.budget));
@@ -115,7 +124,9 @@ export class ChatController {
   private reaction: EmotionReaction | null = null;
   private raf = 0;
   private lastFrame = 0;
-  private timers = { listen: 0, waking: 0, hide: 0, mood: 0, poll: 0 };
+  private timers = { listen: 0, waking: 0, hide: 0, mood: 0, poll: 0, hint: 0 };
+  /** When this window last cleared the conversation itself (to ignore the echo of `aura://memory-changed`). */
+  private clearedAt = 0;
   private disposed = false;
 
   constructor(private readonly hooks: CharacterHooks) {}
@@ -124,6 +135,7 @@ export class ChatController {
     void this.checkStatus();
     void this.refreshMood();
     void this.refreshBudget();
+    void this.refreshHistory(); // the stored conversation (continues after a restart)
     this.timers.poll = window.setInterval(() => void this.checkStatus(), STATUS_POLL_MS);
     return () => this.dispose();
   }
@@ -202,6 +214,7 @@ export class ChatController {
     clearTimeout(this.timers.mood);
     this.holding = false;
     this.bubble = null;
+    this.hideMemoryHint();
     this.phase = 'waiting';
     this.hooks.setBase('thinking');
     this.hooks.setHalo('thinking');
@@ -397,6 +410,57 @@ export class ChatController {
     void settingsOpen();
   }
 
+  // ───────────────────────────── memory ─────────────────────────────
+
+  /** `aura://memory-learned`: show the hint (not over a reply that is still being typed). */
+  memoryLearned(facts: string[]): void {
+    if (!facts.length || this.disposed) return;
+    this.memoryHint = facts;
+    this.scheduleHintHide(MEMORY_HINT_MS);
+    void this.refreshBudget(); // the memory block grew
+  }
+
+  private scheduleHintHide(ms: number): void {
+    clearTimeout(this.timers.hint);
+    this.timers.hint = window.setTimeout(() => {
+      if (this.bubble && this.phase === 'idle') return this.scheduleHintHide(1500); // goes with the bubble
+      this.memoryHint = null;
+    }, ms);
+  }
+
+  hideMemoryHint(): void {
+    clearTimeout(this.timers.hint);
+    this.memoryHint = null;
+  }
+
+  /** The hint was clicked: the memory tab in the settings window. */
+  openMemory(): void {
+    this.hideMemoryHint();
+    void settingsOpen('memory');
+  }
+
+  /** `aura://memory-changed`: a pass, an edit in the memory tab, or "delete everything" there. */
+  memoryChanged(e: MemoryChanged): void {
+    if (this.disposed) return;
+    // Our own "پاک کردن" sends the same event; by then a new message may already be on its way.
+    if (e.conversationCleared) {
+      if (Date.now() - this.clearedAt > SELF_CLEAR_ECHO_MS) this.conversationCleared();
+    } else if (this.historyOpen) void this.refreshHistory(); // a compaction moved the divider
+    void this.refreshBudget();
+  }
+
+  /** The stored conversation was deleted (here or from the memory tab): empty the UI too. */
+  private conversationCleared(): void {
+    this.turn++; // ignore events of a reply that was running
+    this.writer.finishNow();
+    this.bubble = null;
+    this.hideMemoryHint();
+    if (this.phase !== 'idle') this.endTurn('calm');
+    this.history = [];
+    this.windowStart = 0;
+    void this.refreshMood();
+  }
+
   dismissBubble(): void {
     clearTimeout(this.timers.hide);
     if (this.phase === 'idle') this.bubble = null;
@@ -421,13 +485,8 @@ export class ChatController {
 
   async clearHistory(): Promise<void> {
     await historyClear();
-    this.turn++; // ignore events of a reply that was running
-    this.writer.finishNow();
-    this.bubble = null;
-    if (this.phase !== 'idle') this.endTurn('calm');
-    this.history = [];
-    this.windowStart = 0;
-    void this.refreshMood();
+    this.clearedAt = Date.now();
+    this.conversationCleared();
     void this.refreshBudget();
   }
 

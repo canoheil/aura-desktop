@@ -4,9 +4,10 @@
   // Each tab keeps its own draft; the save bar belongs to the tab on screen.
   import { onMount } from 'svelte';
   import { frontendReady } from '../../lib/ipc';
-  import { closeThisWindow, onSettingsChanged, settingsGet, type Settings } from '../../lib/ipc/settings';
+  import { closeThisWindow, onSettingsChanged, onSettingsTab, settingsGet, settingsPendingTab, type Settings, type SettingsTab } from '../../lib/ipc/settings';
   import { AiForm, PersonaForm } from '../../lib/settings/form.svelte';
   import AiTab from './AiTab.svelte';
+  import MemoryTab from './MemoryTab.svelte';
   import PersonaTab from './PersonaTab.svelte';
   import Setup from './Setup.svelte';
 
@@ -17,7 +18,7 @@
     { id: 'behavior', label: 'رفتار', icon: '◔', ready: false },
     { id: 'look', label: 'ظاهر', icon: '◐', ready: false },
     { id: 'tools', label: 'ابزارها', icon: '⚒', ready: false },
-    { id: 'memory', label: 'حافظه', icon: '❖', ready: false },
+    { id: 'memory', label: 'حافظه', icon: '❖', ready: true },
     { id: 'about', label: 'درباره', icon: 'ℹ', ready: true },
   ];
 
@@ -38,25 +39,34 @@
     toastTimer = window.setTimeout(() => (toast = null), 2600);
   }
 
+  /** Opened for a tab (e.g. the "یادم موند ✓" hint → memory). Ignored during the first-run setup. */
+  function goTo(t: SettingsTab | null): void {
+    if (t && mode === 'settings') tab = t;
+  }
+
   onMount(() => {
-    let unlisten = () => {};
+    const unlisteners: (() => void)[] = [];
     void (async () => {
       try {
         const s: Settings = await settingsGet();
         form = new AiForm(s.ai);
         personaForm = new PersonaForm(s.persona);
         mode = s.firstRunDone ? 'settings' : 'setup';
-        unlisten = await onSettingsChanged((next) => {
-          form?.external(next.ai);
-          personaForm?.external(next.persona);
-        });
+        unlisteners.push(
+          await onSettingsChanged((next) => {
+            form?.external(next.ai);
+            personaForm?.external(next.persona);
+          }),
+        );
+        goTo(await settingsPendingTab());
+        unlisteners.push(await onSettingsTab(goTo));
       } catch (e) {
         loadError = String(e);
       }
       // Next frame: the first paint is ready, so showing the (hidden) window can't flash white.
       requestAnimationFrame(() => void frontendReady());
     })();
-    return () => unlisten();
+    return () => unlisteners.forEach((u) => u());
   });
 
   async function setupFinished(how: 'done' | 'skipped'): Promise<void> {
@@ -112,11 +122,13 @@
           <AiTab {form} />
         {:else if tab === 'persona' && personaForm}
           <PersonaTab form={personaForm} />
+        {:else if tab === 'memory'}
+          <MemoryTab notify={showToast} />
         {:else if tab === 'about'}
           <section class="card about">
             <h2>Aura Desktop</h2>
             <p>همدم انیمه‌ای که روی دسکتاپ ویندوزت زندگی می‌کنه. همه‌چیز لوکال اجرا می‌شه: مدل روی Ollama خودت، تنظیمات و گفتگو روی همین سیستم.</p>
-            <p class="hint">نسخه <span class="ltr">0.1.0</span> · فاز ۳ (شخصیت و احساسات)</p>
+            <p class="hint">نسخه <span class="ltr">0.1.0</span> · فاز ۴ (حافظه)</p>
             <p class="hint">میانبر چت: <span class="ltr kbd">Ctrl+Alt+A</span> · یا روی Aura کلیک کن.</p>
           </section>
         {/if}
