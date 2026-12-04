@@ -365,7 +365,10 @@ impl ChatService {
             Vec::new()
         });
         let window_after = store.markers().map(|m| m.window_after).unwrap_or(0);
-        let svc = Self { store: Some(store), ..Self::default() };
+        // Message ids continue after the stored ones (they are unique in the database, and two runs may
+        // share a millisecond in tests).
+        let seq = store.max_message_id().map(|n| n.max(0) as u64 + 1).unwrap_or(1);
+        let svc = Self { store: Some(store), seq: AtomicU64::new(seq), ..Self::default() };
         if let Ok(mut i) = svc.inner.lock() {
             i.window_start = loaded.iter().position(|m| m.id > window_after).unwrap_or(loaded.len());
             if let Some(last) = loaded.iter().rev().find(|m| m.entry.role == Role::Assistant) {

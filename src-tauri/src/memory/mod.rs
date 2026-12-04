@@ -101,7 +101,7 @@ fn fitting(msgs: &[StoredMessage], name: &str, budget: usize) -> usize {
     for (i, m) in msgs.iter().enumerate() {
         used += pass::transcript_tokens(m, name);
         if used > budget {
-            return i.max(1).min(msgs.len());
+            return i.max(1); // i < len here
         }
     }
     msgs.len()
